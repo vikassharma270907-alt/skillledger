@@ -1,0 +1,17 @@
+# SkillLedger What-If SHA-256 Invariance & Rollback Verification
+manifest_sha256: f761978e4f11c0f4ae603e40bdb2830e44421dbffbd310ba3d1942625d8620a5
+before_sha256:   f761978e4f11c0f4ae603e40bdb2830e44421dbffbd310ba3d1942625d8620a5
+
+[cli_whatif] flag=build--no-isolation impacted_rows=2 rollback=True
+[cli_whatif] flag=build--sdist impacted_rows=4 rollback=True
+[cli_whatif] flag=build--wheel impacted_rows=4 rollback=True
+[cli_whatif] flag=docker--build-no-cache impacted_rows=7 rollback=True
+[cli_whatif] flag=docker--cap-drop impacted_rows=4 rollback=True
+[scratch_rollback] flag=build--no-isolation impacted=2 restored_status=active
+[scratch_rollback] flag=build--sdist impacted=4 restored_status=active
+[scratch_rollback] flag=build--wheel impacted=4 restored_status=active
+[scratch_rollback] flag=docker--build-no-cache impacted=7 restored_status=active
+[scratch_rollback] flag=docker--cap-drop impacted=4 restored_status=active
+
+after_sha256:    f761978e4f11c0f4ae603e40bdb2830e44421dbffbd310ba3d1942625d8620a5
+sha256_invariant: True

@@ -1,0 +1,42 @@
+@import "tailwindcss" source(".");
+@source "../index.html";
+
+@layer base {
+  :root {
+    --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #0b101b;
+    color: #f1f5f9;
+  }
+
+  code, pre, textarea.font-mono, input.font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+/* Custom subtle scrollbars for dense audit tables and Cypher drawer */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}

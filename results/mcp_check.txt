@@ -1,0 +1,8 @@
+command: C:\Users\vikas sharma\AppData\Local\Programs\relate\relate.EXE serve --mcp stdio --database ./data/skillledger.rl --read-only --safe
+tools_list: ['read_cypher', 'get_schema']
+get_schema_keys: ['Claim', 'Example', 'Flag', 'Skill', 'Step', 'Tool', 'TraceRun']
+read_cypher_rows: 8
+write_cypher_refused: True (Only MATCH queries are allowed for read-query)
+sha256_before: f761978e4f11c0f4ae603e40bdb2830e44421dbffbd310ba3d1942625d8620a5
+sha256_after:  f761978e4f11c0f4ae603e40bdb2830e44421dbffbd310ba3d1942625d8620a5
+sha256_match:  True

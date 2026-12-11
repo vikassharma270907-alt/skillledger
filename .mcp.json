@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "skillledger_relate": {
+      "command": "relate",
+      "args": [
+        "serve",
+        "--mcp",
+        "stdio",
+        "--database",
+        "./data/skillledger.rl",
+        "--read-only",
+        "--safe"
+      ]
+    }
+  }
+}

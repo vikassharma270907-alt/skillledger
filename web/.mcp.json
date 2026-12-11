@@ -1,0 +1,106 @@
+{
+    "mcpServers":  {
+                       "magic":  {
+                                     "args":  [
+                                                  "C:\\Users\\vikas sharma\\.gemini\\config\\plugins\\magic\\dist\\index.js"
+                                              ],
+                                     "env":  {
+
+                                             },
+                                     "command":  "node"
+                                 },
+                       "context-mode":  {
+                                            "args":  [
+                                                         "C:/Users/vikas sharma/.gemini/config/plugins/context-mode/server.mjs",
+                                                         "--agent",
+                                                         "antigravity"
+                                                     ],
+                                            "env":  {
+
+                                                    },
+                                            "command":  "node"
+                                        },
+                       "laya":  {
+                                    "args":  [
+                                                 "-m",
+                                                 "laya.mcp.server"
+                                             ],
+                                    "env":  {
+                                                "LAYA_PRELOAD":  "0",
+                                                "LAYA_THREADS":  "8",
+                                                "LAYA_DEVICE":  "cpu"
+                                            },
+                                    "command":  "C:\\Users\\vikas sharma\\AppData\\Local\\Programs\\Python\\Python312\\python.exe"
+                                },
+                       "codex-review":  {
+                                            "args":  [
+                                                         "C:/Users/vikas sharma/.gemini/config/plugins/codex-review/mcp/server.mjs"
+                                                     ],
+                                            "env":  {
+
+                                                    },
+                                            "command":  "node"
+                                        },
+                       "figma":  {
+                                     "type":  "http",
+                                     "url":  "https://mcp.figma.com/mcp"
+                                 },
+                       "context7":  {
+                                        "args":  [
+                                                     "-y",
+                                                     "@upstash/context7-mcp"
+                                                 ],
+                                        "env":  {
+
+                                                },
+                                        "command":  "npx"
+                                    },
+                       "chrome-devtools":  {
+                                               "args":  [
+                                                            "-y",
+                                                            "chrome-devtools-mcp@latest"
+                                                        ],
+                                               "env":  {
+
+                                                       },
+                                               "command":  "npx"
+                                           },
+                       "skillspector":  {
+                                            "args":  [
+                                                         "-m",
+                                                         "skillspector.cli",
+                                                         "mcp"
+                                                     ],
+                                            "env":  {
+                                                        "PYTHONUNBUFFERED":  "1",
+                                                        "PYTHONIOENCODING":  "utf-8"
+                                                    },
+                                            "command":  "C:\\Users\\vikas sharma\\AppData\\Roaming\\uv\\tools\\skillspector\\Scripts\\python.exe"
+                                        },
+                       "understand-anything":  {
+                                                   "args":  [
+                                                                "C:/Users/vikas sharma/.gemini/config/plugins/understand-anything/packages/mcp/bin/understand-anything-mcp.mjs"
+                                                            ],
+                                                   "env":  {
+
+                                                           },
+                                                   "command":  "node"
+                                               },
+                       "graphify":  {
+                                        "args":  [
+
+                                                 ],
+                                        "env":  {
+
+                                                },
+                                        "command":  "C:/Users/vikas sharma/.local/bin/graphify-mcp.exe"
+                                    },
+                       "21st":  {
+                                    "url":  "https://21st.dev/api/mcp",
+                                    "headers":  {
+                                                    "x-api-key":  "${API_KEY_21ST}"
+                                                },
+                                    "type":  "http"
+                                }
+                   }
+}

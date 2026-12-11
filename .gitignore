@@ -17,6 +17,14 @@ tmp_*.rl
 *.rl.wal
 relate_agent_context.txt
 
+# Local IDE / Antigravity harness artifacts
+.agents/
+.coderabbit.yaml
+scripts/antigravity-sync.cmd
+scripts/antigravity-sync.ps1
+scripts/setup-project.ps1
+scripts/ralph/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

@@ -1,0 +1,1280 @@
+import init, { RelateDb } from '@relate/relate-wasm';
+import wasmUrl from '@relate/relate-wasm/relate_bg.wasm?url';
+import { isWasmTrap } from '@relate/relate-wasm/trap.js';
+import { parseEnvelope } from '@relate/relate-wasm/envelope.js';
+import type {
+  BitemporalClaimRow,
+  ContradictionRow,
+  CoverageAndConflictRow,
+  DriftAuditPayload,
+  EngineStatus,
+  FlagDriftRow,
+  GraphEdgeData,
+  GraphNodeData,
+  LiveCypherRecord,
+  SampleTaskEntry,
+  SeedBundle,
+  StepRecallRow,
+  TaskSubgraphPayload,
+  WhatIfAffectedRow,
+  WhatIfPayload,
+  WireEnvelope,
+} from './types';
+import type { ActiveFlagOption } from './components/Tab3WhatIf';
+import type { ConsolePreset } from './components/Tab4ConsoleBitemporal';
+import { topologicalOrderSteps } from './utils/topoSort';
+
+const WRITE_KEYWORD_RE = /\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|LOAD\s+CSV)\b/i;
+const WRITE_PLAN_OP_RE =
+  /Create|Merge|Delete|DetachDelete|SetProperty|SetLabels|RemoveProperty|RemoveLabels|DropIndex|DropConstraint/i;
+
+function sanitizeFulltextQuery(raw: string): string {
+  const cleaned = raw
+    .replace(/[^a-zA-Z0-9\s_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || 'relate';
+}
+
+let wasmInitialized = false;
+let dbInstance: RelateDb | null = null;
+let cachedBundle: SeedBundle | null = null;
+let queueTail: Promise<unknown> = Promise.resolve();
+let recordCounter = 0;
+
+function enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
+  const next = queueTail.then(
+    () => fn(),
+    () => fn()
+  );
+  queueTail = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+function toJsSafe(val: unknown): unknown {
+  if (typeof val === 'bigint') {
+    const num = Number(val);
+    return Number.isSafeInteger(num) ? num : val.toString();
+  }
+  if (Array.isArray(val)) {
+    return val.map(toJsSafe);
+  }
+  if (val !== null && typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[k] = toJsSafe(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+function parseWire(rawJson: string): WireEnvelope {
+  const env = parseEnvelope(rawJson) as unknown as WireEnvelope;
+  return {
+    ...env,
+    rows: (env.rows ?? []).map((r) => toJsSafe(r) as Record<string, unknown>),
+    stats: (toJsSafe(env.stats ?? {}) as Record<string, unknown>) ?? {},
+  };
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const data = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function planContainsWriteOperator(planNode: unknown): string | null {
+  if (!planNode || typeof planNode !== 'object') return null;
+  const obj = planNode as Record<string, unknown>;
+  const root =
+    obj.root && typeof obj.root === 'object' ? (obj.root as Record<string, unknown>) : obj;
+  const op = String(root.operator ?? root.operatorType ?? root.op ?? '');
+  if (WRITE_PLAN_OP_RE.test(op)) {
+    return op;
+  }
+  if (Array.isArray(root.children)) {
+    for (const child of root.children) {
+      const hit = planContainsWriteOperator(child);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function resolveQueryKey(bundle: SeedBundle, prefix: string): { key: string; cypher: string } {
+  const entries = Object.entries(bundle.queries ?? {});
+  const exact = entries.find(([k]) => k === prefix || k.startsWith(`${prefix}_`));
+  if (exact) return { key: exact[0], cypher: exact[1] };
+  throw new Error(`Query '${prefix}' missing from seed_bundle.json`);
+}
+
+function extractEdgeEndpoints(
+  relType: string,
+  rec: Record<string, unknown>
+): { src: string; dst: string; props: Record<string, unknown> } {
+  let src = '';
+  let dst = '';
+
+  switch (relType) {
+    case 'HAS_STEP':
+      src = String(rec.skill_id ?? rec.from ?? '');
+      dst = String(rec.step_id ?? rec.to ?? '');
+      break;
+    case 'DEPENDS_ON':
+      src = String(rec.from_step_id ?? rec.step_id ?? rec.from ?? '');
+      dst = String(rec.to_step_id ?? rec.depends_on_id ?? rec.to ?? '');
+      break;
+    case 'USES_TOOL':
+      src = String(rec.step_id ?? rec.from ?? '');
+      dst = String(rec.tool_id ?? rec.to ?? '');
+      break;
+    case 'REQUIRES_FLAG':
+      src = String(rec.step_id ?? rec.from ?? '');
+      dst = String(rec.flag_id ?? rec.to ?? '');
+      break;
+    case 'HAS_FLAG':
+      src = String(rec.tool_id ?? rec.from ?? '');
+      dst = String(rec.flag_id ?? rec.to ?? '');
+      break;
+    case 'EXEMPLIFIED_BY':
+      src = String(rec.step_id ?? rec.from ?? '');
+      dst = String(rec.example_id ?? rec.to ?? '');
+      break;
+    case 'GROUNDED_IN':
+      src = String(rec.step_id ?? rec.from ?? '');
+      dst = String(rec.trace_id ?? rec.to ?? '');
+      break;
+    case 'ASSERTS':
+      src = String(rec.step_id ?? rec.from ?? '');
+      dst = String(rec.claim_id ?? rec.to ?? '');
+      break;
+    case 'SUPERSEDES':
+      src = String(rec.newer_claim_id ?? rec.claim_id ?? rec.from ?? '');
+      dst = String(rec.older_claim_id ?? rec.supersedes_id ?? rec.to ?? '');
+      break;
+    case 'CONFLICTS_WITH':
+      src = String(rec.from_step_id ?? rec.step_id ?? rec.from ?? '');
+      dst = String(rec.to_step_id ?? rec.conflicts_with_id ?? rec.to ?? '');
+      break;
+    default:
+      src = String(rec.from ?? rec.source ?? '');
+      dst = String(rec.to ?? rec.target ?? '');
+  }
+
+  const skipKeys = new Set([
+    'from',
+    'to',
+    'source',
+    'target',
+    'skill_id',
+    'step_id',
+    'from_step_id',
+    'to_step_id',
+    'depends_on_id',
+    'tool_id',
+    'flag_id',
+    'example_id',
+    'trace_id',
+    'claim_id',
+    'newer_claim_id',
+    'older_claim_id',
+    'supersedes_id',
+    'conflicts_with_id',
+  ]);
+
+  const props: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (!skipKeys.has(k) && v !== undefined) {
+      props[k] = v;
+    }
+  }
+  return { src, dst, props };
+}
+
+function executeUnsafeSync(
+  cypher: string,
+  params: Record<string, unknown> | null,
+  readOnly = false
+): WireEnvelope {
+  if (!dbInstance) {
+    throw new Error('Relate WASM database is not initialized.');
+  }
+  try {
+    const paramsJson = params ? JSON.stringify(params) : null;
+    const raw = readOnly
+      ? dbInstance.execute(cypher, paramsJson, { readOnly: true })
+      : dbInstance.execute(cypher, paramsJson);
+    return parseWire(raw);
+  } catch (err) {
+    if (isWasmTrap(err)) {
+      dbInstance = null;
+    }
+    throw err;
+  }
+}
+
+async function computeStoreDigestSync(): Promise<string> {
+  const flagsEnv = executeUnsafeSync(
+    'MATCH (f:Flag) RETURN f.id AS id, f.live_status AS live_status, f.required AS required ORDER BY f.id LIMIT 1000',
+    null,
+    true
+  );
+  const stepsEnv = executeUnsafeSync(
+    'MATCH (st:Step) RETURN st.id AS id, st.deprecated AS deprecated, st.expect_status AS expect_status ORDER BY st.id LIMIT 1000',
+    null,
+    true
+  );
+  const countsEnv = executeUnsafeSync('MATCH (n) RETURN count(n) AS n_count', null, true);
+  const relsEnv = executeUnsafeSync('MATCH ()-[r]->() RETURN count(r) AS r_count', null, true);
+  return sha256Hex(
+    JSON.stringify({
+      flags: flagsEnv.rows,
+      steps: stepsEnv.rows,
+      n: countsEnv.rows[0]?.n_count ?? 0,
+      r: relsEnv.rows[0]?.r_count ?? 0,
+    })
+  );
+}
+
+export class SkillLedgerWasmEngine {
+  private onCypherRecord?: (rec: LiveCypherRecord) => void;
+
+  constructor(onCypherRecord?: (rec: LiveCypherRecord) => void) {
+    this.onCypherRecord = onCypherRecord;
+  }
+
+  private emitRecord(
+    label: string,
+    queryName: string,
+    cypher: string,
+    params: Record<string, unknown>,
+    env: WireEnvelope,
+    mode: LiveCypherRecord['mode']
+  ): void {
+    if (!this.onCypherRecord) return;
+    recordCounter += 1;
+    this.onCypherRecord({
+      id: `q-${recordCounter}`,
+      label,
+      queryName,
+      cypher,
+      params,
+      rowCount: env.rows.length,
+      elapsedMs: env.elapsed_ms ?? 0,
+      mode,
+      timestamp: new Date().toISOString(),
+      error: env.error,
+    });
+  }
+
+  async boot(): Promise<{ status: EngineStatus; bundle: SeedBundle }> {
+    const bundleUrl = `${import.meta.env.BASE_URL}seed_bundle.json`;
+    const resp = await fetch(bundleUrl, { cache: 'no-store' });
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch ${bundleUrl}: HTTP ${resp.status}`);
+    }
+    const bundle = (await resp.json()) as SeedBundle;
+    cachedBundle = bundle;
+
+    return enqueue(async () => {
+      if (!wasmInitialized) {
+        await init({ module_or_path: wasmUrl });
+        wasmInitialized = true;
+      }
+
+      if (dbInstance) {
+        try {
+          dbInstance.free();
+        } catch {
+          // ignore cleanup failure
+        }
+        dbInstance = null;
+      }
+
+      const t0 = performance.now();
+      dbInstance = new RelateDb();
+
+      // 1. Apply schema DDL (constraints + range/vector/fulltext indexes)
+      for (const stmt of bundle.schema_ddl ?? []) {
+        const clean = stmt.trim();
+        if (!clean) continue;
+        const ddlEnv = executeUnsafeSync(clean, null);
+        if (ddlEnv.error) {
+          throw new Error(`Schema DDL failed: ${ddlEnv.error}\nStatement: ${clean}`);
+        }
+      }
+
+      // 2. Hydrate nodes + relationships inside a single explicit transaction
+      dbInstance.begin();
+      try {
+        const insertNodes = (
+          label: string,
+          rows: Array<Record<string, unknown>>,
+          isStep = false
+        ) => {
+          if (!rows || rows.length === 0) return;
+          const cypher = isStep
+            ? `UNWIND $rows AS row CREATE (n:Step) SET n = row, n.embedding = vector(row.embedding, 384, FLOAT32)`
+            : `UNWIND $rows AS row CREATE (n:${label}) SET n = row`;
+          const env = executeUnsafeSync(cypher, { rows });
+          if (env.error) {
+            throw new Error(`Hydrate :${label} failed: ${env.error}`);
+          }
+        };
+
+        insertNodes('Skill', bundle.nodes.skills);
+        insertNodes('Tool', bundle.nodes.tools);
+        insertNodes('Flag', bundle.nodes.flags);
+        insertNodes('Step', bundle.nodes.steps, true);
+        insertNodes('Example', bundle.nodes.examples);
+        insertNodes('Claim', bundle.nodes.claims);
+        insertNodes('TraceRun', bundle.nodes.traces);
+
+        const insertRels = (
+          relType: string,
+          srcLabel: string,
+          dstLabel: string,
+          records: Array<Record<string, unknown>>
+        ) => {
+          if (!records || records.length === 0) return;
+          const batch = records
+            .map((r) => extractEdgeEndpoints(relType, r))
+            .filter((item) => item.src && item.dst);
+          if (batch.length === 0) return;
+          const cypher = `UNWIND $rows AS row MATCH (a:${srcLabel} {id: row.src}), (b:${dstLabel} {id: row.dst}) CREATE (a)-[r:${relType}]->(b) SET r = row.props`;
+          const env = executeUnsafeSync(cypher, { rows: batch });
+          if (env.error) {
+            throw new Error(`Hydrate [:${relType}] failed: ${env.error}`);
+          }
+        };
+
+        insertRels('HAS_STEP', 'Skill', 'Step', bundle.relationships.has_step);
+        insertRels('DEPENDS_ON', 'Step', 'Step', bundle.relationships.depends_on);
+        insertRels('USES_TOOL', 'Step', 'Tool', bundle.relationships.uses_tool);
+        insertRels('REQUIRES_FLAG', 'Step', 'Flag', bundle.relationships.requires_flag);
+        insertRels('HAS_FLAG', 'Tool', 'Flag', bundle.relationships.has_flag);
+        insertRels('EXEMPLIFIED_BY', 'Step', 'Example', bundle.relationships.exemplified_by);
+        insertRels('GROUNDED_IN', 'Step', 'TraceRun', bundle.relationships.grounded_in);
+        insertRels('ASSERTS', 'Step', 'Claim', bundle.relationships.asserts);
+        insertRels('SUPERSEDES', 'Claim', 'Claim', bundle.relationships.supersedes);
+        insertRels('CONFLICTS_WITH', 'Step', 'Step', bundle.relationships.conflicts_with);
+
+        dbInstance.commit();
+      } catch (err) {
+        try {
+          dbInstance.rollback();
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+
+      const hydrationMs = performance.now() - t0;
+      const nCountEnv = executeUnsafeSync('MATCH (n) RETURN count(n) AS cnt', null, true);
+      const rCountEnv = executeUnsafeSync('MATCH ()-[r]->() RETURN count(r) AS cnt', null, true);
+      const nodeCount = Number(nCountEnv.rows[0]?.cnt ?? 0);
+      const relCount = Number(rCountEnv.rows[0]?.cnt ?? 0);
+      const storeSha256 = await computeStoreDigestSync();
+
+      return {
+        status: {
+          state: 'ready',
+          hydrationMs,
+          nodeCount,
+          relCount,
+          storeSha256,
+          corpusSha256: bundle.corpus_sha256 ?? storeSha256,
+          bundleSource: bundleUrl,
+        },
+        bundle,
+      };
+    });
+  }
+
+  private async ensureReady(): Promise<SeedBundle> {
+    if (!dbInstance) {
+      await this.boot();
+    }
+    if (!cachedBundle) {
+      throw new Error('Seed bundle not loaded.');
+    }
+    return cachedBundle;
+  }
+
+  async runTaskSubgraph(task: SampleTaskEntry): Promise<TaskSubgraphPayload> {
+    const bundle = await this.ensureReady();
+    const { key, cypher } = resolveQueryKey(bundle, 'q01');
+    const qText = sanitizeFulltextQuery(task.query ?? '');
+    const params = {
+      q_vec: task.embedding,
+      q_text: qText,
+      k: 6,
+      top_seeds: 4,
+    };
+
+    return enqueue(async () => {
+      const env = executeUnsafeSync(cypher, params, true);
+      this.emitRecord(`Task Recall (${task.id})`, key, cypher, params, env, 'READ');
+      if (env.error) throw new Error(env.error);
+
+      return this.buildTaskSubgraphPayload(bundle, env.rows);
+    });
+  }
+
+  async runKeywordSearch(keyword: string): Promise<TaskSubgraphPayload> {
+    const bundle = await this.ensureReady();
+    const cleanKeyword = sanitizeFulltextQuery(keyword);
+    if (!keyword.trim()) {
+      throw new Error('Keyword query must be non-empty.');
+    }
+
+    const cypher = `
+MATCH (seed:Step)
+SEARCH seed IN (FULLTEXT INDEX step_fulltext FOR $q_text LIMIT $k) SCORE AS f_score
+WHERE coalesce(seed.deprecated, false) = false
+WITH seed, f_score
+ORDER BY f_score DESC, seed.id ASC
+LIMIT $top_seeds
+MATCH (seed)-[:DEPENDS_ON*0..5]->(req:Step)
+WHERE coalesce(req.deprecated, false) = false
+WITH req,
+     max(f_score) AS seed_score,
+     collect(DISTINCT seed.id) AS matched_by_seeds
+OPTIONAL MATCH (sk:Skill)-[:HAS_STEP]->(req)
+OPTIONAL MATCH (req)-[dep:DEPENDS_ON]->(pr:Step)
+OPTIONAL MATCH (req)-[ut:USES_TOOL]->(t:Tool)
+OPTIONAL MATCH (req)-[rf:REQUIRES_FLAG]->(f:Flag)
+OPTIONAL MATCH (req)-[:EXEMPLIFIED_BY]->(ex:Example)
+RETURN req.id AS step_id,
+       coalesce(sk.id, req.skill_id) AS skill_id,
+       coalesce(sk.name, req.skill_id) AS skill_name,
+       coalesce(sk.total_tokens, 0) AS skill_total_tokens,
+       req.title AS title,
+       req.kind AS kind,
+       req.order AS step_order,
+       req.instruction AS instruction,
+       req.done_criteria AS done_criteria,
+       req.expect_status AS expect_status,
+       req.token_cost AS token_cost,
+       seed_score,
+       matched_by_seeds,
+       collect(DISTINCT CASE WHEN pr IS NULL THEN NULL ELSE {from: req.id, to: pr.id, kind: dep.kind, reason: dep.reason} END) AS prereqs,
+       collect(DISTINCT CASE WHEN t IS NULL THEN NULL ELSE {id: t.id, binary: t.binary, subcommand: t.subcommand, live_status: t.live_status, role: ut.role} END) AS tools,
+       collect(DISTINCT CASE WHEN f IS NULL THEN NULL ELSE {id: f.id, name: f.name, short_name: f.short_name, live_status: f.live_status, replacement_flag: f.replacement_flag, documented_syntax: rf.documented_syntax, line_no: rf.line_no} END) AS flags,
+       collect(DISTINCT CASE WHEN ex IS NULL THEN NULL ELSE {id: ex.id, title: ex.title, command: ex.command, expected_output: ex.expected_output, exit_code: ex.exit_code} END) AS examples
+ORDER BY seed_score DESC, step_order ASC, step_id ASC
+LIMIT 40
+`.trim();
+
+    const params = { q_text: cleanKeyword, k: 6, top_seeds: 4 };
+    return enqueue(async () => {
+      const env = executeUnsafeSync(cypher, params, true);
+      this.emitRecord(
+        `Keyword Search ("${cleanKeyword}")`,
+        'q01_fulltext',
+        cypher,
+        params,
+        env,
+        'READ'
+      );
+      if (env.error) throw new Error(env.error);
+
+      return this.buildTaskSubgraphPayload(bundle, env.rows);
+    });
+  }
+
+  private buildTaskSubgraphPayload(
+    bundle: SeedBundle,
+    rows: Array<Record<string, unknown>>
+  ): TaskSubgraphPayload {
+    const stepMap = new Map<string, Omit<StepRecallRow, 'topoOrder'>>();
+    const rawPrereqEdges: Array<{ from: string; to: string; kind?: string; reason?: string }> = [];
+
+    for (const r of rows) {
+      const stepId = String(r.step_id ?? r.id ?? '');
+      if (!stepId) continue;
+
+      const tools = Array.isArray(r.tools)
+        ? (r.tools as Array<Record<string, unknown>>)
+            .filter((t) => t && t.id)
+            .map((t) => ({
+              id: String(t.id),
+              binary: String(t.binary ?? ''),
+              subcommand: String(t.subcommand ?? ''),
+            }))
+        : [];
+      const flags = Array.isArray(r.flags)
+        ? (r.flags as Array<Record<string, unknown>>)
+            .filter((f) => f && f.id)
+            .map((f) => ({
+              id: String(f.id),
+              name: String(f.name ?? f.id),
+              live_status: String(f.live_status ?? 'active'),
+              replacement_flag: f.replacement_flag ? String(f.replacement_flag) : null,
+            }))
+        : [];
+      const examples = Array.isArray(r.examples)
+        ? (r.examples as Array<Record<string, unknown>>)
+            .filter((e) => e && e.id)
+            .map((e) => ({
+              id: String(e.id),
+              title: String(e.title ?? e.id),
+              command: String(e.command ?? ''),
+              expected_output: e.expected_output ? String(e.expected_output) : undefined,
+            }))
+        : [];
+
+      const prereqIds: string[] = [];
+      if (Array.isArray(r.prereqs)) {
+        for (const pr of r.prereqs as Array<Record<string, unknown>>) {
+          if (pr && pr.from && pr.to) {
+            const from = String(pr.from);
+            const to = String(pr.to);
+            rawPrereqEdges.push({
+              from,
+              to,
+              kind: pr.kind ? String(pr.kind) : undefined,
+              reason: pr.reason ? String(pr.reason) : undefined,
+            });
+            if (from === stepId) {
+              prereqIds.push(to);
+            }
+          }
+        }
+      }
+
+      const matchedBySeeds = Array.isArray(r.matched_by_seeds)
+        ? (r.matched_by_seeds as unknown[]).filter(Boolean).map(String)
+        : [];
+      const score = Number(r.seed_score ?? r.score ?? 0);
+      const isSeed = matchedBySeeds.includes(stepId);
+
+      const existing = stepMap.get(stepId);
+      if (!existing) {
+        stepMap.set(stepId, {
+          stepId,
+          title: String(r.title ?? stepId),
+          skillId: String(r.skill_id ?? ''),
+          kind: String(r.kind ?? 'script_backed'),
+          instruction: String(r.instruction ?? ''),
+          doneCriteria: String(r.done_criteria ?? ''),
+          expectStatus: String(r.expect_status ?? 'PASS'),
+          tokenCost: Number(r.token_cost ?? 0),
+          score,
+          isSeed,
+          tools,
+          flags,
+          examples,
+          prereqIds,
+        });
+      } else {
+        existing.score = Math.max(existing.score, score);
+        existing.isSeed = existing.isSeed || isSeed;
+      }
+    }
+
+    const orderedSteps = topologicalOrderSteps(Array.from(stepMap.values()));
+
+    // Compute token comparisons
+    const subgraphTokens = orderedSteps.reduce((acc, s) => acc + s.tokenCost, 0);
+    const targetSkillIds = new Set(orderedSteps.map((s) => s.skillId).filter(Boolean));
+    const skillById = new Map<string, Record<string, unknown>>();
+    for (const sk of bundle.nodes.skills) {
+      skillById.set(String(sk.id), sk);
+    }
+    let flatSkillTokens = 0;
+    for (const sid of targetSkillIds) {
+      flatSkillTokens += Number(skillById.get(sid)?.total_tokens ?? 0);
+    }
+    const allCorpusFlatTokens =
+      Number(bundle.stats?.total_flat_tokens ?? 0) ||
+      bundle.nodes.skills.reduce((acc, sk) => acc + Number(sk.total_tokens ?? 0), 0);
+
+    // Build Cytoscape nodes & edges
+    const nodeMap = new Map<string, GraphNodeData>();
+    const edgeMap = new Map<string, GraphEdgeData>();
+
+    for (const sid of targetSkillIds) {
+      const sk = skillById.get(sid);
+      nodeMap.set(`skill:${sid}`, {
+        id: `skill:${sid}`,
+        label: String(sk?.name ?? sid),
+        role: 'skill',
+        subtitle: String(sk?.summary ?? ''),
+        meta: sk,
+      });
+    }
+
+    for (const st of orderedSteps) {
+      nodeMap.set(st.stepId, {
+        id: st.stepId,
+        label: `${st.topoOrder}. ${st.title}`,
+        role: 'step',
+        subtitle: st.instruction,
+        meta: {
+          skill_id: st.skillId,
+          kind: st.kind,
+          token_cost: st.tokenCost,
+          seed_score: st.score,
+          is_seed: st.isSeed,
+        },
+      });
+
+      if (st.skillId && nodeMap.has(`skill:${st.skillId}`)) {
+        const eid = `hs:${st.skillId}->${st.stepId}`;
+        edgeMap.set(eid, {
+          id: eid,
+          source: `skill:${st.skillId}`,
+          target: st.stepId,
+          label: 'HAS_STEP',
+          kind: 'skill',
+        });
+      }
+
+      for (const t of st.tools) {
+        const tid = `tool:${t.id}`;
+        if (!nodeMap.has(tid)) {
+          nodeMap.set(tid, {
+            id: tid,
+            label: `${t.binary} ${t.subcommand}`.trim(),
+            role: 'tool',
+            meta: t,
+          });
+        }
+        const eid = `ut:${st.stepId}->${tid}`;
+        edgeMap.set(eid, {
+          id: eid,
+          source: st.stepId,
+          target: tid,
+          label: 'USES_TOOL',
+          kind: 'tool',
+        });
+      }
+
+      for (const f of st.flags) {
+        const fid = `flag:${f.id}`;
+        if (!nodeMap.has(fid)) {
+          nodeMap.set(fid, {
+            id: fid,
+            label: f.name,
+            role: f.live_status === 'active' ? 'flag' : 'alert_amber',
+            meta: f,
+          });
+        }
+        const eid = `rf:${st.stepId}->${fid}`;
+        edgeMap.set(eid, {
+          id: eid,
+          source: st.stepId,
+          target: fid,
+          label: 'REQUIRES_FLAG',
+          kind: 'flag',
+        });
+      }
+
+      for (const ex of st.examples) {
+        const exid = `ex:${ex.id}`;
+        if (!nodeMap.has(exid)) {
+          nodeMap.set(exid, {
+            id: exid,
+            label: ex.title,
+            role: 'example',
+            subtitle: ex.command,
+            meta: ex,
+          });
+        }
+        const eid = `eb:${st.stepId}->${exid}`;
+        edgeMap.set(eid, {
+          id: eid,
+          source: st.stepId,
+          target: exid,
+          label: 'EXEMPLIFIED_BY',
+          kind: 'example',
+        });
+      }
+    }
+
+    for (const pr of rawPrereqEdges) {
+      if (stepMap.has(pr.from) && stepMap.has(pr.to)) {
+        const eid = `dep:${pr.from}->${pr.to}`;
+        edgeMap.set(eid, {
+          id: eid,
+          source: pr.from,
+          target: pr.to,
+          label: pr.kind ? `DEPENDS_ON (${pr.kind})` : 'DEPENDS_ON',
+          kind: 'depends',
+        });
+      }
+    }
+
+    return {
+      steps: orderedSteps,
+      subgraphTokens,
+      flatSkillTokens: Math.max(flatSkillTokens, subgraphTokens),
+      allCorpusFlatTokens: Math.max(allCorpusFlatTokens, subgraphTokens),
+      nodes: Array.from(nodeMap.values()),
+      edges: Array.from(edgeMap.values()),
+    };
+  }
+
+  async runDriftAudit(): Promise<DriftAuditPayload> {
+    const bundle = await this.ensureReady();
+    const q02 = resolveQueryKey(bundle, 'q02');
+    const q03 = resolveQueryKey(bundle, 'q03');
+    const q04 = resolveQueryKey(bundle, 'q04');
+
+    const stepTitleById = new Map<string, string>();
+    for (const st of bundle.nodes.steps) {
+      stepTitleById.set(String(st.id), String(st.title ?? st.id));
+    }
+
+    return enqueue(async () => {
+      const env2 = executeUnsafeSync(q02.cypher, null, true);
+      this.emitRecord('Flag Drift & Required Flag Audit', q02.key, q02.cypher, {}, env2, 'READ');
+      if (env2.error) throw new Error(`q02 error: ${env2.error}`);
+
+      const env3 = executeUnsafeSync(q03.cypher, null, true);
+      this.emitRecord('Trace Contradiction Audit', q03.key, q03.cypher, {}, env3, 'READ');
+      if (env3.error) throw new Error(`q03 error: ${env3.error}`);
+
+      const env4 = executeUnsafeSync(q04.cypher, null, true);
+      this.emitRecord('Coverage Gap & Conflict Audit', q04.key, q04.cypher, {}, env4, 'READ');
+      if (env4.error) throw new Error(`q04 error: ${env4.error}`);
+
+      const flagDrift: FlagDriftRow[] = env2.rows.map((r) => {
+        const kindRaw = String(r.drift_type ?? r.drift_kind ?? 'FLAG_DRIFT');
+        const kind: FlagDriftRow['kind'] = kindRaw.includes('UNDOCUMENTED')
+          ? 'UNDOCUMENTED_REQUIRED_FLAG'
+          : 'FLAG_DRIFT';
+        return {
+          kind,
+          skillId: String(r.skill_id ?? ''),
+          stepId: String(r.step_id ?? ''),
+          stepTitle: String(r.step_title ?? r.step_id ?? ''),
+          toolId: String(r.tool_id ?? ''),
+          flagId: String(r.flag_id ?? ''),
+          flagName: String(r.flag_name ?? r.flag_id ?? ''),
+          liveStatus: String(r.live_status ?? ''),
+          documentedSyntax: String(r.documented_syntax ?? ''),
+          replacementFlag: r.replacement_flag ? String(r.replacement_flag) : null,
+          lineNo: r.source_line != null ? Number(r.source_line) : null,
+          reason: r.reason ? String(r.reason) : undefined,
+        };
+      });
+
+      const contradictions: ContradictionRow[] = env3.rows.map((r) => {
+        const dsIds = Array.isArray(r.downstream_step_ids)
+          ? (r.downstream_step_ids as unknown[]).filter(Boolean).map(String)
+          : [];
+        return {
+          stepId: String(r.step_id ?? ''),
+          stepTitle: String(r.step_title ?? r.step_id ?? ''),
+          skillId: String(r.skill_id ?? ''),
+          expectStatus: String(r.expect_status ?? 'PASS'),
+          traceId: String(r.trace_id ?? ''),
+          observedStatus: String(r.observed_status ?? 'FAIL'),
+          exitCode: r.exit_code != null ? Number(r.exit_code) : null,
+          errorCode: r.error_code ? String(r.error_code) : null,
+          command: String(r.command ?? ''),
+          notes: String(r.notes ?? ''),
+          downstreamSteps: dsIds.map((id) => ({
+            id,
+            title: stepTitleById.get(id) ?? id,
+          })),
+        };
+      });
+
+      const coverageAndConflicts: CoverageAndConflictRow[] = env4.rows.map((r) => {
+        const auditKind = String(r.audit_kind ?? 'COVERAGE_GAP');
+        const isConflict = auditKind === 'CONFLICT_PAIR' || Boolean(r.conflict_step_id);
+        const conflictStepId = r.conflict_step_id ? String(r.conflict_step_id) : undefined;
+        return {
+          kind: isConflict ? 'CONFLICTS_WITH' : 'COVERAGE_GAP',
+          stepId: String(r.step_id ?? ''),
+          stepTitle: String(r.step_title ?? r.step_id ?? ''),
+          skillId: String(r.skill_id ?? ''),
+          gapReason: isConflict
+            ? undefined
+            : `${String(r.gap_type ?? 'COVERAGE_GAP')}: ${String(r.reason ?? '')}`,
+          otherStepId: conflictStepId,
+          otherStepTitle: conflictStepId ? stepTitleById.get(conflictStepId) ?? conflictStepId : undefined,
+          otherSkillId: r.conflict_skill_id ? String(r.conflict_skill_id) : undefined,
+          conflictReason: r.reason ? String(r.reason) : undefined,
+          severity: r.severity ? String(r.severity) : undefined,
+        };
+      });
+
+      // Build Cytoscape audit graph
+      const nodeMap = new Map<string, GraphNodeData>();
+      const edgeMap = new Map<string, GraphEdgeData>();
+
+      for (const fd of flagDrift) {
+        const stepRole = fd.kind === 'UNDOCUMENTED_REQUIRED_FLAG' ? 'alert_purple' : 'alert_amber';
+        if (!nodeMap.has(fd.stepId)) {
+          nodeMap.set(fd.stepId, {
+            id: fd.stepId,
+            label: fd.stepTitle,
+            role: stepRole,
+            subtitle: `${fd.kind} (${fd.skillId})`,
+            meta: fd as unknown as Record<string, unknown>,
+          });
+        }
+        const fid = `flag:${fd.flagId}`;
+        if (!nodeMap.has(fid)) {
+          nodeMap.set(fid, {
+            id: fid,
+            label: fd.flagName,
+            role: fd.kind === 'UNDOCUMENTED_REQUIRED_FLAG' ? 'alert_purple' : 'flag',
+            subtitle: `status=${fd.liveStatus}`,
+            meta: fd as unknown as Record<string, unknown>,
+          });
+        }
+        const eid = `fd:${fd.stepId}->${fid}`;
+        edgeMap.set(eid, {
+          id: eid,
+          source: fd.stepId,
+          target: fid,
+          label: fd.kind === 'UNDOCUMENTED_REQUIRED_FLAG' ? 'MISSING_REQ_FLAG' : 'FLAG_DRIFT',
+          kind: 'flag',
+        });
+      }
+
+      for (const c of contradictions) {
+        nodeMap.set(c.stepId, {
+          id: c.stepId,
+          label: c.stepTitle,
+          role: 'alert_red',
+          subtitle: `${c.expectStatus} -> ${c.observedStatus}`,
+          meta: c as unknown as Record<string, unknown>,
+        });
+        const tid = `trace:${c.traceId}`;
+        nodeMap.set(tid, {
+          id: tid,
+          label: `${c.traceId} (exit ${c.exitCode ?? '?'})`,
+          role: 'trace',
+          subtitle: c.notes,
+          meta: c as unknown as Record<string, unknown>,
+        });
+        edgeMap.set(`ct:${c.stepId}->${tid}`, {
+          id: `ct:${c.stepId}->${tid}`,
+          source: c.stepId,
+          target: tid,
+          label: 'FAIL_TRACE',
+          kind: 'trace',
+        });
+        for (const ds of c.downstreamSteps) {
+          if (!nodeMap.has(ds.id)) {
+            nodeMap.set(ds.id, {
+              id: ds.id,
+              label: ds.title,
+              role: 'alert_amber',
+              subtitle: `Impacted downstream step`,
+            });
+          }
+          edgeMap.set(`dep:${ds.id}->${c.stepId}`, {
+            id: `dep:${ds.id}->${c.stepId}`,
+            source: ds.id,
+            target: c.stepId,
+            label: 'DEPENDS_ON',
+            kind: 'depends',
+          });
+        }
+      }
+
+      for (const cc of coverageAndConflicts) {
+        if (cc.kind === 'CONFLICTS_WITH' && cc.otherStepId) {
+          if (!nodeMap.has(cc.stepId)) {
+            nodeMap.set(cc.stepId, {
+              id: cc.stepId,
+              label: cc.stepTitle,
+              role: 'alert_purple',
+              subtitle: cc.skillId,
+            });
+          }
+          if (!nodeMap.has(cc.otherStepId)) {
+            nodeMap.set(cc.otherStepId, {
+              id: cc.otherStepId,
+              label: cc.otherStepTitle ?? cc.otherStepId,
+              role: 'alert_purple',
+              subtitle: cc.otherSkillId ?? '',
+            });
+          }
+          const eid = `conf:${[cc.stepId, cc.otherStepId].sort().join('--')}`;
+          edgeMap.set(eid, {
+            id: eid,
+            source: cc.stepId,
+            target: cc.otherStepId,
+            label: `CONFLICTS_WITH (${cc.severity ?? 'high'})`,
+            kind: 'conflict',
+          });
+        }
+      }
+
+      return {
+        flagDrift,
+        contradictions,
+        coverageAndConflicts,
+        nodes: Array.from(nodeMap.values()),
+        edges: Array.from(edgeMap.values()),
+      };
+    });
+  }
+
+  async getActiveFlagOptions(): Promise<ActiveFlagOption[]> {
+    await this.ensureReady();
+    return enqueue(() => {
+      const env = executeUnsafeSync(
+        `MATCH (f:Flag) RETURN f.id AS id, f.tool_id AS tool_id, f.name AS name, f.live_status AS live_status ORDER BY f.live_status ASC, f.tool_id ASC, f.name ASC LIMIT 200`,
+        null,
+        true
+      );
+      if (env.error) throw new Error(env.error);
+      return env.rows.map((r) => ({
+        id: String(r.id ?? ''),
+        toolId: String(r.tool_id ?? ''),
+        name: String(r.name ?? r.id ?? ''),
+        liveStatus: String(r.live_status ?? ''),
+      }));
+    });
+  }
+
+  async runWhatIfSimulation(flagId: string): Promise<WhatIfPayload> {
+    const bundle = await this.ensureReady();
+    const q05 = resolveQueryKey(bundle, 'q05');
+    const stepTitleById = new Map<string, string>();
+    for (const st of bundle.nodes.steps) {
+      stepTitleById.set(String(st.id), String(st.title ?? st.id));
+    }
+
+    return enqueue(async () => {
+      if (!dbInstance) throw new Error('Relate WASM instance unavailable.');
+
+      const beforeDigest = await computeStoreDigestSync();
+      let liveStatusDuringTx = 'unknown';
+      let q05Rows: Array<Record<string, unknown>> = [];
+      let flagName = flagId;
+
+      dbInstance.begin();
+      try {
+        const mutateCypher = `MATCH (f:Flag {id: $flag_id}) SET f.live_status = 'removed' RETURN f.id AS id, f.name AS name, f.live_status AS live_status`;
+        const mutEnv = executeUnsafeSync(mutateCypher, { flag_id: flagId });
+        if (mutEnv.error) throw new Error(mutEnv.error);
+        liveStatusDuringTx = String(mutEnv.rows[0]?.live_status ?? 'removed');
+        flagName = String(mutEnv.rows[0]?.name ?? flagId);
+
+        const q05Params = { flag_id: flagId };
+        const q05Env = executeUnsafeSync(q05.cypher, q05Params);
+        this.emitRecord(
+          `What-If Removal (${flagName}) [TX_ROLLBACK]`,
+          q05.key,
+          q05.cypher,
+          q05Params,
+          q05Env,
+          'TX_ROLLBACK'
+        );
+        if (q05Env.error) throw new Error(q05Env.error);
+        q05Rows = q05Env.rows;
+      } finally {
+        dbInstance.rollback();
+      }
+
+      const afterEnv = executeUnsafeSync(
+        `MATCH (f:Flag {id: $flag_id}) RETURN f.live_status AS live_status LIMIT 1`,
+        { flag_id: flagId },
+        true
+      );
+      const liveStatusAfterRollback = String(afterEnv.rows[0]?.live_status ?? 'unknown');
+      const afterDigest = await computeStoreDigestSync();
+
+      const affected: WhatIfAffectedRow[] = q05Rows.map((r) => {
+        const tierRaw = String(r.impact_tier ?? 'DIRECT_PATCH_REQUIRED');
+        const hopDistance = Number(r.hop_distance ?? (tierRaw === 'DIRECT_PATCH_REQUIRED' ? 0 : 1));
+        const directId = String(
+          r.direct_step_id ??
+            (Array.isArray(r.direct_step_ids) ? r.direct_step_ids[0] : undefined) ??
+            r.step_id ??
+            ''
+        );
+        return {
+          flagId: String(r.flag_id ?? flagId),
+          flagName: String(r.flag_name ?? flagName),
+          directStepId: directId,
+          directStepTitle: stepTitleById.get(directId) ?? directId,
+          impactScope:
+            hopDistance === 0 || tierRaw === 'DIRECT_PATCH_REQUIRED'
+              ? 'DIRECT_PATCH_REQUIRED'
+              : 'TRANSITIVE_REVIEW',
+          affectedStepId: String(r.step_id ?? ''),
+          affectedStepTitle: String(r.step_title ?? r.step_id ?? ''),
+          affectedSkillId: String(r.skill_id ?? ''),
+          hopDistance,
+          documentedSyntax: r.documented_syntax ? String(r.documented_syntax) : null,
+          sourceLine: r.source_line != null ? Number(r.source_line) : null,
+          replacementFlag: r.replacement_flag ? String(r.replacement_flag) : null,
+        };
+      });
+
+      const nodeMap = new Map<string, GraphNodeData>();
+      const edgeMap = new Map<string, GraphEdgeData>();
+
+      const rootFlagId = `flag:${flagId}`;
+      nodeMap.set(rootFlagId, {
+        id: rootFlagId,
+        label: `${flagName} (simulated removed)`,
+        role: 'flag',
+        subtitle: `Simulated removal inside rolled-back TX`,
+      });
+
+      for (const row of affected) {
+        const isDirect = row.impactScope === 'DIRECT_PATCH_REQUIRED';
+        const existing = nodeMap.get(row.affectedStepId);
+        if (!existing || isDirect) {
+          nodeMap.set(row.affectedStepId, {
+            id: row.affectedStepId,
+            label: row.affectedStepTitle,
+            role: isDirect ? 'alert_red' : 'alert_amber',
+            subtitle: `${row.impactScope} · ${row.affectedSkillId}`,
+            meta: row as unknown as Record<string, unknown>,
+          });
+        }
+        if (isDirect) {
+          edgeMap.set(`req:${row.affectedStepId}->${rootFlagId}`, {
+            id: `req:${row.affectedStepId}->${rootFlagId}`,
+            source: row.affectedStepId,
+            target: rootFlagId,
+            label: 'REQUIRES_FLAG',
+            kind: 'flag',
+          });
+        } else if (row.directStepId && row.directStepId !== row.affectedStepId) {
+          edgeMap.set(`dep:${row.affectedStepId}->${row.directStepId}`, {
+            id: `dep:${row.affectedStepId}->${row.directStepId}`,
+            source: row.affectedStepId,
+            target: row.directStepId,
+            label: `DEPENDS_ON (${row.hopDistance}h)`,
+            kind: 'depends',
+          });
+        }
+      }
+
+      return {
+        flagId,
+        flagName,
+        beforeDigest,
+        afterDigest,
+        invarianceVerified: beforeDigest === afterDigest,
+        liveStatusDuringTx,
+        liveStatusAfterRollback,
+        affected,
+        nodes: Array.from(nodeMap.values()),
+        edges: Array.from(edgeMap.values()),
+      };
+    });
+  }
+
+  async getClaimScopes(): Promise<string[]> {
+    await this.ensureReady();
+    return enqueue(() => {
+      const env = executeUnsafeSync(
+        `MATCH (c:Claim) RETURN DISTINCT c.scope AS scope ORDER BY scope LIMIT 100`,
+        null,
+        true
+      );
+      if (env.error) return [];
+      return env.rows.map((r) => String(r.scope ?? '')).filter(Boolean);
+    });
+  }
+
+  async runBitemporalAudit(scope: string, targetDateIso: string): Promise<BitemporalClaimRow[]> {
+    const bundle = await this.ensureReady();
+    const q06 = resolveQueryKey(bundle, 'q06');
+    const params = {
+      scope: scope || 'all',
+      as_of: targetDateIso,
+    };
+
+    return enqueue(() => {
+      const env = executeUnsafeSync(q06.cypher, params, true);
+      this.emitRecord(
+        `Bi-Temporal Audit (${targetDateIso})`,
+        q06.key,
+        q06.cypher,
+        params,
+        env,
+        'READ'
+      );
+      if (env.error) throw new Error(env.error);
+
+      return env.rows.map((r) => {
+        const assertedSteps = Array.isArray(r.asserted_by_steps)
+          ? (r.asserted_by_steps as unknown[]).filter(Boolean).map(String)
+          : [];
+        const firstStep = assertedSteps[0] ?? '';
+        return {
+          claimId: String(r.claim_id ?? r.id ?? ''),
+          stepId: assertedSteps.join(', ') || firstStep,
+          stepTitle: assertedSteps.join(', '),
+          skillId: '',
+          scope: String(r.scope ?? ''),
+          text: String(r.text ?? ''),
+          validFrom: String(r.valid_from ?? ''),
+          validTo: r.valid_to ? String(r.valid_to) : null,
+          recordedAt: String(r.recorded_at ?? ''),
+          closedAt: r.closed_at ? String(r.closed_at) : null,
+          groundingScore: Number(r.grounding_score ?? 0),
+          actuallyValidOnTarget: Boolean(r.actually_valid_on),
+          agentBelievedOnTarget: Boolean(r.agent_believed_on),
+          supersededById: r.superseded_by ? String(r.superseded_by) : null,
+          supersededAt: r.superseded_at ? String(r.superseded_at) : null,
+        };
+      });
+    });
+  }
+
+  async runReadOnlyConsole(
+    rawCypher: string,
+    paramsJson: string,
+    mode: 'RUN' | 'EXPLAIN' | 'PROFILE'
+  ): Promise<{ envelope: WireEnvelope; guardBlocked?: string }> {
+    await this.ensureReady();
+
+    let parsedParams: Record<string, unknown> = {};
+    try {
+      const trimmed = paramsJson.trim();
+      parsedParams = trimmed ? (JSON.parse(trimmed) as Record<string, unknown>) : {};
+    } catch (err) {
+      return {
+        envelope: {
+          columns: [],
+          rows: [],
+          stats: {},
+          error: `Invalid $params JSON: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      };
+    }
+
+    const stripped = rawCypher.trim().replace(/^(EXPLAIN|PROFILE)\s+/i, '');
+
+    // Stage 1: Write-keyword regex guard
+    const regexHit = WRITE_KEYWORD_RE.exec(stripped);
+    if (regexHit) {
+      const reason = `Stage-1 regex guard rejected forbidden write keyword: '${regexHit[1]}'`;
+      const blockedEnv: WireEnvelope = { columns: [], rows: [], stats: {}, error: reason };
+      this.emitRecord(
+        'Console Guard Blocked (Regex)',
+        'console_guard',
+        rawCypher,
+        parsedParams,
+        blockedEnv,
+        'READ'
+      );
+      return { envelope: blockedEnv, guardBlocked: reason };
+    }
+
+    return enqueue(() => {
+      if (!dbInstance) throw new Error('Relate WASM instance unavailable.');
+
+      // Stage 2: Plan inspection via db.classify() + EXPLAIN plan tree check
+      const clsRaw = dbInstance.classify(stripped, JSON.stringify(parsedParams));
+      const cls = parseWire(clsRaw);
+      if (cls.error) {
+        this.emitRecord(
+          `Console ${mode} Error`,
+          'console',
+          rawCypher,
+          parsedParams,
+          cls,
+          mode === 'RUN' ? 'READ' : mode
+        );
+        return { envelope: cls };
+      }
+      if (cls.queryType && cls.queryType !== 'r') {
+        const reason = `Stage-2 classify/EXPLAIN guard rejected queryType='${cls.queryType}' (expected 'r')`;
+        const blockedEnv: WireEnvelope = { ...cls, error: reason };
+        this.emitRecord(
+          'Console Guard Blocked (Plan)',
+          'console_guard',
+          rawCypher,
+          parsedParams,
+          blockedEnv,
+          'READ'
+        );
+        return { envelope: blockedEnv, guardBlocked: reason };
+      }
+
+      const planHit = planContainsWriteOperator(cls.plan);
+      if (planHit) {
+        const reason = `Stage-2 EXPLAIN plan guard rejected write operator '${planHit}'`;
+        const blockedEnv: WireEnvelope = { ...cls, error: reason };
+        this.emitRecord(
+          'Console Guard Blocked (Operator)',
+          'console_guard',
+          rawCypher,
+          parsedParams,
+          blockedEnv,
+          'READ'
+        );
+        return { envelope: blockedEnv, guardBlocked: reason };
+      }
+
+      // Stage 3: Execute in WASM readOnly access mode
+      const execQuery =
+        mode === 'EXPLAIN'
+          ? `EXPLAIN ${stripped}`
+          : mode === 'PROFILE'
+          ? `PROFILE ${stripped}`
+          : stripped;
+      const env = executeUnsafeSync(execQuery, parsedParams, mode !== 'EXPLAIN');
+      this.emitRecord(
+        `Console ${mode}`,
+        `console_${mode.toLowerCase()}`,
+        execQuery,
+        parsedParams,
+        env,
+        mode === 'RUN' ? 'READ' : mode
+      );
+      return { envelope: env };
+    });
+  }
+
+  getConsolePresets(bundle: SeedBundle): ConsolePreset[] {
+    const presets: ConsolePreset[] = [
+      {
+        id: 'schema',
+        label: 'Schema Introspection',
+        cypher: 'CALL db.schema.nodeTypeProperties()',
+        paramsJson: '{}',
+      },
+      {
+        id: 'skill_counts',
+        label: 'Skills & Token Totals',
+        cypher:
+          'MATCH (s:Skill)-[:HAS_STEP]->(st:Step)\nRETURN s.id AS skill_id, s.domain AS domain, s.total_tokens AS flat_tokens, count(st) AS step_count, sum(st.token_cost) AS sum_step_tokens\nORDER BY step_count DESC LIMIT 20',
+        paramsJson: '{}',
+      },
+    ];
+
+    const firstTask = bundle.sample_tasks[0];
+    for (const [k, q] of Object.entries(bundle.queries ?? {})) {
+      let paramsJson = '{}';
+      if (k.startsWith('q01') && firstTask) {
+        paramsJson = JSON.stringify({
+          q_vec: firstTask.embedding,
+          q_text: sanitizeFulltextQuery(firstTask.query),
+          k: 6,
+          top_seeds: 4,
+        });
+      } else if (k.startsWith('q05')) {
+        paramsJson = JSON.stringify({ flag_id: bundle.nodes.flags[0]?.id ?? '' });
+      } else if (k.startsWith('q06')) {
+        paramsJson = JSON.stringify({ scope: 'all', as_of: '2026-11-20T00:00:00Z' });
+      }
+      presets.push({ id: k, label: k, cypher: q, paramsJson });
+    }
+    return presets;
+  }
+}

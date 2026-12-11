@@ -1,0 +1,22 @@
+# SkillLedger Write & Safe-Mode Guard Verification
+store: D:\neo4j hackathon\data\skillledger.rl
+sha256_before: f761978e4f11c0f4ae603e40bdb2830e44421dbffbd310ba3d1942625d8620a5
+
+[create_node] py_blocked=True cli_blocked=True (rc=6) | semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read
+[merge_node] py_blocked=True cli_blocked=True (rc=6) | semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read
+[set_property] py_blocked=True cli_blocked=True (rc=6) | semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read
+[delete_node] py_blocked=True cli_blocked=True (rc=1) | ConstraintVerificationFailed: DeleteConnectedNode: Cannot delete node with relationships unless DETACH
+[detach_delete] py_blocked=True cli_blocked=True (rc=6) | semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read
+[drop_index] py_blocked=True cli_blocked=True (rc=6) | semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read
+[create_index] py_blocked=True cli_blocked=True (rc=6) | semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read
+[remove_property] py_blocked=True cli_blocked=True (rc=6) | semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read
+[load_csv] py_blocked=True cli_blocked=True (rc=1) | LOAD CSV file unavailable
+[call_subquery_write] py_blocked=True cli_blocked=True (rc=6) | semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read
+[unbounded_match] py_blocked=False cli_blocked=True (rc=6) | syntax error: SafeModeViolation: This statement is not allowed in safe mode: an unbounded read (`MATCH … RETURN` or `MAT
+[unbounded_varlen] py_blocked=False cli_blocked=True (rc=6) | syntax error: SafeModeViolation: This statement is not allowed in safe mode: an unbounded read (`MATCH … RETURN` or `MAT
+
+statements_tested: 12
+writes_succeeded: 0/10
+cli_safe_blocked: 12/12
+sha256_after:  f761978e4f11c0f4ae603e40bdb2830e44421dbffbd310ba3d1942625d8620a5
+sha256_invariant: True

@@ -1,0 +1,12 @@
+CREATE RANGE INDEX `flag_status` FOR (n:`Flag`) ON (n.`live_status`);
+CREATE VECTOR INDEX `step_embedding` FOR (n:`Step`) ON (n.`embedding`) WITH [n.`deprecated`] OPTIONS {indexConfig: {`vector.default_search_expansion_factor`: 3.0,`vector.dimensions`: 384,`vector.hnsw.ef_construction`: 100,`vector.hnsw.m`: 16,`vector.quantization.type`: 'BINARY',`vector.similarity_function`: 'COSINE'}};
+CREATE FULLTEXT INDEX `step_fulltext` FOR (n:`Step`) ON EACH [n.`title`, n.`instruction`, n.`done_criteria`] OPTIONS {indexConfig: {`fulltext.analyzer`: 'standard-no-stop-words',`fulltext.eventually_consistent`: false}};
+CREATE RANGE INDEX `step_skill` FOR (n:`Step`) ON (n.`skill_id`);
+CREATE RANGE INDEX `trace_status` FOR (n:`TraceRun`) ON (n.`observed_status`);
+CREATE CONSTRAINT `claim_id` FOR (n:`Claim`) REQUIRE (n.`id`) IS UNIQUE;
+CREATE CONSTRAINT `example_id` FOR (n:`Example`) REQUIRE (n.`id`) IS UNIQUE;
+CREATE CONSTRAINT `flag_id` FOR (n:`Flag`) REQUIRE (n.`id`) IS UNIQUE;
+CREATE CONSTRAINT `skill_id` FOR (n:`Skill`) REQUIRE (n.`id`) IS UNIQUE;
+CREATE CONSTRAINT `step_id` FOR (n:`Step`) REQUIRE (n.`id`) IS UNIQUE;
+CREATE CONSTRAINT `tool_id` FOR (n:`Tool`) REQUIRE (n.`id`) IS UNIQUE;
+CREATE CONSTRAINT `trace_id` FOR (n:`TraceRun`) REQUIRE (n.`id`) IS UNIQUE;

@@ -1,0 +1,504 @@
+{
+  "version": "1.0",
+  "description": "Evaluation suite for SkillLedger: 30 coding-agent retrieval tasks (25 multi-hop + 5 single-step edge cases) and 15 drift/contradiction/coverage fault scenarios (10 true faults + 5 clean controls).",
+  "tasks": [
+    {
+      "id": "task-01",
+      "query": "Export Relate hybrid RRF search results as a structured JSON envelope in safe mode",
+      "target_skill_id": "relate-cypher25-search",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rc25-01-open-store",
+        "rc25-02-inspect-schema",
+        "rc25-03-create-vector-index",
+        "rc25-04-create-fulltext-index",
+        "rc25-05-vector-search",
+        "rc25-07-fulltext-search",
+        "rc25-08-hybrid-rrf-merge",
+        "rc25-09-export-envelope"
+      ]
+    },
+    {
+      "id": "task-02",
+      "query": "Run Cypher 25 vector SEARCH on step_embedding with cosine filter",
+      "target_skill_id": "relate-cypher25-search",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rc25-01-open-store",
+        "rc25-02-inspect-schema",
+        "rc25-03-create-vector-index",
+        "rc25-05-vector-search"
+      ]
+    },
+    {
+      "id": "task-03",
+      "query": "Execute Cypher 25 fulltext SEARCH with post-SEARCH WHERE st.deprecated = false",
+      "target_skill_id": "relate-cypher25-search",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rc25-01-open-store",
+        "rc25-02-inspect-schema",
+        "rc25-04-create-fulltext-index",
+        "rc25-07-fulltext-search"
+      ]
+    },
+    {
+      "id": "task-04",
+      "query": "Merge semantic vector and lexical fulltext rankings using Reciprocal Rank Fusion",
+      "target_skill_id": "relate-cypher25-search",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rc25-01-open-store",
+        "rc25-02-inspect-schema",
+        "rc25-03-create-vector-index",
+        "rc25-04-create-fulltext-index",
+        "rc25-05-vector-search",
+        "rc25-07-fulltext-search",
+        "rc25-08-hybrid-rrf-merge"
+      ]
+    },
+    {
+      "id": "task-05",
+      "query": "Create 384-d cosine vector index WITH [st.deprecated] on Relate Step nodes",
+      "target_skill_id": "relate-cypher25-search",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rc25-01-open-store",
+        "rc25-02-inspect-schema",
+        "rc25-03-create-vector-index"
+      ]
+    },
+    {
+      "id": "task-06",
+      "query": "Start Relate MCP stdio server safely in read-only mode and verify tools/list",
+      "target_skill_id": "relate-safe-mcp-ops",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rsmo-01-verify-store-info",
+        "rsmo-02-validate-read-only-flags",
+        "rsmo-03-enforce-safe-mode",
+        "rsmo-05-launch-mcp-stdio",
+        "rsmo-06-probe-mcp-tools"
+      ]
+    },
+    {
+      "id": "task-07",
+      "query": "Check installed Relate embedded agent skill bundle for version drift after MCP handshake",
+      "target_skill_id": "relate-safe-mcp-ops",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rsmo-01-verify-store-info",
+        "rsmo-02-validate-read-only-flags",
+        "rsmo-03-enforce-safe-mode",
+        "rsmo-05-launch-mcp-stdio",
+        "rsmo-06-probe-mcp-tools",
+        "rsmo-08-sync-agent-skill"
+      ]
+    },
+    {
+      "id": "task-08",
+      "query": "Serve read-only Relate HTTP Query API v2 with max-traversal-depth 10",
+      "target_skill_id": "relate-safe-mcp-ops",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rsmo-01-verify-store-info",
+        "rsmo-02-validate-read-only-flags",
+        "rsmo-03-enforce-safe-mode",
+        "rsmo-07-http-query-surface"
+      ]
+    },
+    {
+      "id": "task-09",
+      "query": "Verify --safe mode bounded hop traversal and --read-only store protection",
+      "target_skill_id": "relate-safe-mcp-ops",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rsmo-01-verify-store-info",
+        "rsmo-02-validate-read-only-flags",
+        "rsmo-03-enforce-safe-mode"
+      ]
+    },
+    {
+      "id": "task-10",
+      "query": "Compact a staged Relate graph into data/skillledger.rl and write SHA-256 manifest",
+      "target_skill_id": "relate-storage-migration",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rsm-01-check-source-metadata",
+        "rsm-02-pull-aura-subgraph",
+        "rsm-04-compact-rl-bundle",
+        "rsm-07-record-sha256-manifest"
+      ]
+    },
+    {
+      "id": "task-11",
+      "query": "Verify single-writer lock safety and scratch TemporaryDirectory rollback for .rl stores",
+      "target_skill_id": "relate-storage-migration",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rsm-01-check-source-metadata",
+        "rsm-02-pull-aura-subgraph",
+        "rsm-04-compact-rl-bundle",
+        "rsm-07-record-sha256-manifest",
+        "rsm-08-verify-single-writer-lock"
+      ]
+    },
+    {
+      "id": "task-12",
+      "query": "Export a portable JSON snapshot directory from a compacted .rl bundle",
+      "target_skill_id": "relate-storage-migration",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rsm-01-check-source-metadata",
+        "rsm-02-pull-aura-subgraph",
+        "rsm-04-compact-rl-bundle",
+        "rsm-06-export-json-snapshot"
+      ]
+    },
+    {
+      "id": "task-13",
+      "query": "Stream CSV node and relationship tables into a fresh Relate store via relate import",
+      "target_skill_id": "relate-storage-migration",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rsm-01-check-source-metadata",
+        "rsm-03-bulk-csv-import"
+      ]
+    },
+    {
+      "id": "task-14",
+      "query": "Hydrate @relate/relate-wasm RelateDb in browser from seed_bundle.json with FLOAT32 vectors",
+      "target_skill_id": "relate-wasm-browser",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rwb-01-init-explicit-wasm-url",
+        "rwb-02-serialize-enqueue",
+        "rwb-03-hydrate-seed-bundle"
+      ]
+    },
+    {
+      "id": "task-15",
+      "query": "Guard browser WASM Cypher console with regex plus EXPLAIN write-operator inspection",
+      "target_skill_id": "relate-wasm-browser",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rwb-01-init-explicit-wasm-url",
+        "rwb-02-serialize-enqueue",
+        "rwb-04-trap-recovery-guard",
+        "rwb-06-explain-readonly-console"
+      ]
+    },
+    {
+      "id": "task-16",
+      "query": "Run What-If flag removal simulation in WASM without mutating primary graph state",
+      "target_skill_id": "relate-wasm-browser",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rwb-01-init-explicit-wasm-url",
+        "rwb-02-serialize-enqueue",
+        "rwb-03-hydrate-seed-bundle",
+        "rwb-07-whatif-disposable-db"
+      ]
+    },
+    {
+      "id": "task-17",
+      "query": "Build production Vite web bundle and verify WASM asset emission",
+      "target_skill_id": "relate-wasm-browser",
+      "is_single_step": false,
+      "required_step_ids": [
+        "rwb-01-init-explicit-wasm-url",
+        "rwb-02-serialize-enqueue",
+        "rwb-04-trap-recovery-guard",
+        "rwb-06-explain-readonly-console",
+        "rwb-08-verify-vite-bundle"
+      ]
+    },
+    {
+      "id": "task-18",
+      "query": "Build Python wheel and sdist after strict-markers pytest and coverage gate",
+      "target_skill_id": "python-packaging-release",
+      "is_single_step": false,
+      "required_step_ids": [
+        "ppr-01-check-pyproject-metadata",
+        "ppr-02-run-pytest-strict-markers",
+        "ppr-04-verify-coverage-gate",
+        "ppr-05-build-wheel-sdist"
+      ]
+    },
+    {
+      "id": "task-19",
+      "query": "Verify wheel archive contents and smoke-test installed CLI in clean virtualenv",
+      "target_skill_id": "python-packaging-release",
+      "is_single_step": false,
+      "required_step_ids": [
+        "ppr-01-check-pyproject-metadata",
+        "ppr-02-run-pytest-strict-markers",
+        "ppr-04-verify-coverage-gate",
+        "ppr-05-build-wheel-sdist",
+        "ppr-06-check-wheel-contents",
+        "ppr-07-smoke-install-venv"
+      ]
+    },
+    {
+      "id": "task-20",
+      "query": "Run FastAPI security regression tests with strict Pydantic validation",
+      "target_skill_id": "fastapi-security-audit",
+      "is_single_step": false,
+      "required_step_ids": [
+        "fsa-01-audit-asgi-entrypoint",
+        "fsa-02-validate-pydantic-models",
+        "fsa-03-run-security-tests"
+      ]
+    },
+    {
+      "id": "task-21",
+      "query": "Launch multi-worker production Uvicorn and confirm /docs is disabled",
+      "target_skill_id": "fastapi-security-audit",
+      "is_single_step": false,
+      "required_step_ids": [
+        "fsa-01-audit-asgi-entrypoint",
+        "fsa-02-validate-pydantic-models",
+        "fsa-03-run-security-tests",
+        "fsa-06-multiworker-uvicorn",
+        "fsa-07-verify-openapi-headers",
+        "fsa-08-disable-docs-in-prod"
+      ]
+    },
+    {
+      "id": "task-22",
+      "query": "Run local FastAPI development server scoped with --reload-dir",
+      "target_skill_id": "fastapi-security-audit",
+      "is_single_step": false,
+      "required_step_ids": [
+        "fsa-01-audit-asgi-entrypoint",
+        "fsa-02-validate-pydantic-models",
+        "fsa-03-run-security-tests",
+        "fsa-05-uvicorn-reload-dev"
+      ]
+    },
+    {
+      "id": "task-23",
+      "query": "Deploy hardened non-root, read-only, capability-dropped container via Docker Compose v2",
+      "target_skill_id": "docker-hardening",
+      "is_single_step": false,
+      "required_step_ids": [
+        "dh-01-pin-base-digest",
+        "dh-02-clean-nocache-build",
+        "dh-03-nonroot-user-enforce",
+        "dh-04-readonly-container-rootfs",
+        "dh-05-drop-linux-capabilities",
+        "dh-06-compose-v2-deploy"
+      ]
+    },
+    {
+      "id": "task-24",
+      "query": "Verify live container UID 10001 and read-only root mount after Compose v2 launch",
+      "target_skill_id": "docker-hardening",
+      "is_single_step": false,
+      "required_step_ids": [
+        "dh-01-pin-base-digest",
+        "dh-02-clean-nocache-build",
+        "dh-03-nonroot-user-enforce",
+        "dh-04-readonly-container-rootfs",
+        "dh-05-drop-linux-capabilities",
+        "dh-06-compose-v2-deploy",
+        "dh-08-verify-runtime-user"
+      ]
+    },
+    {
+      "id": "task-25",
+      "query": "Automate git bisect regression search with pytest and reset detached HEAD",
+      "target_skill_id": "git-history-triage",
+      "is_single_step": false,
+      "required_step_ids": [
+        "ght-01-inspect-compact-log",
+        "ght-02-switch-triage-branch",
+        "ght-04-start-git-bisect",
+        "ght-05-run-bisect-pytest",
+        "ght-08-reset-bisect-state"
+      ]
+    },
+    {
+      "id": "task-26",
+      "query": "Open an existing Relate .rl bundle in read-only mode",
+      "target_skill_id": "relate-cypher25-search",
+      "is_single_step": true,
+      "required_step_ids": [
+        "rc25-01-open-store"
+      ]
+    },
+    {
+      "id": "task-27",
+      "query": "Inspect Relate store metadata without acquiring a database lock",
+      "target_skill_id": "relate-safe-mcp-ops",
+      "is_single_step": true,
+      "required_step_ids": [
+        "rsmo-01-verify-store-info"
+      ]
+    },
+    {
+      "id": "task-28",
+      "query": "Initialize @relate/relate-wasm with an explicit Vite asset URL",
+      "target_skill_id": "relate-wasm-browser",
+      "is_single_step": true,
+      "required_step_ids": [
+        "rwb-01-init-explicit-wasm-url"
+      ]
+    },
+    {
+      "id": "task-29",
+      "query": "Pin Dockerfile base image using an immutable SHA-256 digest",
+      "target_skill_id": "docker-hardening",
+      "is_single_step": true,
+      "required_step_ids": [
+        "dh-01-pin-base-digest"
+      ]
+    },
+    {
+      "id": "task-30",
+      "query": "View compact git commit history using --oneline",
+      "target_skill_id": "git-history-triage",
+      "is_single_step": true,
+      "required_step_ids": [
+        "ght-01-inspect-compact-log"
+      ]
+    }
+  ],
+  "fault_scenarios": [
+    {
+      "id": "fault-01",
+      "kind": "FLAG_DRIFT",
+      "step_id": "rc25-05-vector-search",
+      "skill_id": "relate-cypher25-search",
+      "flag_id": "relate-query--mode",
+      "expected_fault": true,
+      "description": "Step documents --mode=envelope whereas live Relate v1.6.0 requires space-separated --mode MODE."
+    },
+    {
+      "id": "fault-02",
+      "kind": "FLAG_DRIFT",
+      "step_id": "rc25-06-legacy-vector-proc",
+      "skill_id": "relate-cypher25-search",
+      "flag_id": "relate-query--vector-querynodes",
+      "expected_fault": true,
+      "description": "Active step still invokes deprecated Cypher 5 db.index.vector.queryNodes instead of SEARCH."
+    },
+    {
+      "id": "fault-03",
+      "kind": "UNDOCUMENTED_REQUIRED_FLAG",
+      "step_id": "rsmo-05-launch-mcp-stdio",
+      "skill_id": "relate-safe-mcp-ops",
+      "flag_id": "relate-serve--database",
+      "expected_fault": true,
+      "description": "Step uses relate-serve without documenting required --database flag in REQUIRES_FLAG."
+    },
+    {
+      "id": "fault-04",
+      "kind": "UNDOCUMENTED_REQUIRED_FLAG",
+      "step_id": "rsm-01-check-source-metadata",
+      "skill_id": "relate-storage-migration",
+      "flag_id": "relate-info--database",
+      "expected_fault": true,
+      "description": "Step uses relate-info without documenting required --database flag."
+    },
+    {
+      "id": "fault-05",
+      "kind": "CONTRADICTION_DRIFT",
+      "step_id": "rsmo-04-unbounded-match-check",
+      "skill_id": "relate-safe-mcp-ops",
+      "flag_id": null,
+      "expected_fault": true,
+      "description": "Step claims expect_status PASS for unbounded MATCH (n) RETURN n under --safe, contradicted by SafeModeViolation exit 6 traces."
+    },
+    {
+      "id": "fault-06",
+      "kind": "CONTRADICTION_DRIFT",
+      "step_id": "rwb-05-thread-affinity-python-bridge",
+      "skill_id": "relate-wasm-browser",
+      "flag_id": null,
+      "expected_fault": true,
+      "description": "Step claims expect_status PASS sharing relate.connect() across threads, contradicted by THREAD_AFFINITY_ERROR FAIL traces."
+    },
+    {
+      "id": "fault-07",
+      "kind": "FLAG_DRIFT",
+      "step_id": "rsm-05-legacy-cl-bundle-path",
+      "skill_id": "relate-storage-migration",
+      "flag_id": "relate-clone--cl-ext-legacy",
+      "expected_fault": true,
+      "description": "Active step references removed .cl extension instead of .rl."
+    },
+    {
+      "id": "fault-08",
+      "kind": "FLAG_DRIFT",
+      "step_id": "ppr-03-legacy-pytest-strict",
+      "skill_id": "python-packaging-release",
+      "flag_id": "pytest--strict-legacy",
+      "expected_fault": true,
+      "description": "Active step references deprecated pytest --strict instead of --strict-markers."
+    },
+    {
+      "id": "fault-09",
+      "kind": "COVERAGE_GAP",
+      "step_id": "rsmo-07-http-query-surface",
+      "skill_id": "relate-safe-mcp-ops",
+      "flag_id": null,
+      "expected_fault": true,
+      "description": "Active step has zero TraceRun grounding records."
+    },
+    {
+      "id": "fault-10",
+      "kind": "CONFLICT",
+      "step_id": "fsa-05-uvicorn-reload-dev",
+      "skill_id": "fastapi-security-audit",
+      "flag_id": null,
+      "expected_fault": true,
+      "description": "Cross-skill CONFLICTS_WITH dh-04-readonly-container-rootfs (dev reloader vs immutable --read-only rootfs)."
+    },
+    {
+      "id": "clean-01",
+      "kind": "CLEAN_CONTROL",
+      "step_id": "rc25-07-fulltext-search",
+      "skill_id": "relate-cypher25-search",
+      "flag_id": "relate-query--read-only",
+      "expected_fault": false,
+      "description": "Clean active step with valid flags, runnable example, and PASS trace."
+    },
+    {
+      "id": "clean-02",
+      "kind": "CLEAN_CONTROL",
+      "step_id": "rsmo-02-validate-read-only-flags",
+      "skill_id": "relate-safe-mcp-ops",
+      "flag_id": "relate-query--read-only",
+      "expected_fault": false,
+      "description": "Clean guardrail step matching live --read-only and --database flags."
+    },
+    {
+      "id": "clean-03",
+      "kind": "CLEAN_CONTROL",
+      "step_id": "rsm-04-compact-rl-bundle",
+      "skill_id": "relate-storage-migration",
+      "flag_id": "relate-clone--to-snapshot-format",
+      "expected_fault": false,
+      "description": "Clean compaction step with PASS trace and current .rl claim."
+    },
+    {
+      "id": "clean-04",
+      "kind": "CLEAN_CONTROL",
+      "step_id": "dh-06-compose-v2-deploy",
+      "skill_id": "docker-hardening",
+      "flag_id": "docker--compose-v2",
+      "expected_fault": false,
+      "description": "Clean Docker Compose v2 step with example and PASS trace."
+    },
+    {
+      "id": "clean-05",
+      "kind": "CLEAN_CONTROL",
+      "step_id": "ght-02-switch-triage-branch",
+      "skill_id": "git-history-triage",
+      "flag_id": "git--switch",
+      "expected_fault": false,
+      "description": "Clean git switch step with example, claim, and PASS trace."
+    }
+  ]
+}
