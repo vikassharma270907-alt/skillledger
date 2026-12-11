@@ -1,0 +1,25 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+
+# Node / Web
+web/node_modules/
+web/dist/
+web/.vite/
+
+# Temp / Scratch Relate stores
+tmp_*.rl
+*.rl.wal
+relate_agent_context.txt
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
