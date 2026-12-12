@@ -61,7 +61,7 @@ export function CopyButton({ text, label = 'Copy', className = '' }: CopyButtonP
       type="button"
       onClick={() => void handleCopy()}
       aria-label={copied ? `${label} copied` : `${label} to clipboard`}
-      className={`inline-flex min-h-7 items-center gap-1.5 rounded-[var(--radius-input)] border border-[var(--line-strong)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-medium text-[var(--text-2)] transition-colors duration-[var(--duration-fast)] hover:border-[var(--accent-border)] hover:text-[var(--text-1)] active:scale-[0.98] ${className}`}
+      className={`relative inline-flex min-h-7 items-center gap-1.5 rounded-[var(--radius-input)] border border-[var(--line-strong)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-medium text-[var(--text-2)] transition-colors duration-[var(--duration-fast)] hover:border-[var(--accent-border)] hover:text-[var(--text-1)] active:scale-[0.98] ${className}`}
     >
       {copied ? (
         <Check className="h-3.5 w-3.5 text-[var(--success)]" aria-hidden="true" />
