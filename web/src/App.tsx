@@ -47,6 +47,7 @@ import type { ActiveFlagOption } from './components/Tab3WhatIf';
 import type { WorkspaceTabKey } from './components/CommandPalette';
 import { ProofModal } from './components/ProofModal';
 import { LedgerOverview, type AuditFilter } from './components/LedgerOverview';
+import { SiteFooter } from './components/SiteFooter';
 import { Tab1TaskSubgraph } from './components/Tab1TaskSubgraph';
 import { TOUR_STEPS, TourOverlay } from './components/TourOverlay';
 import { CopyButton, PanelSkeleton, StatusDot } from './components/uiPrimitives';
@@ -871,7 +872,7 @@ export function App() {
   };
 
   const renderSidebarContent = (isMobile = false) => (
-    <div className="flex h-full flex-col justify-between">
+    <div>
       <div>
         {/* Brand */}
         <div className="flex items-center justify-between border-b border-[var(--line)] px-4 py-3.5">
@@ -1067,7 +1068,7 @@ export function App() {
   );
 
   return (
-    <div className="flex min-h-screen bg-[var(--surface-0)] text-[var(--text-1)]">
+    <div className="flex min-h-dvh bg-[var(--surface-0)] text-[var(--text-1)]">
       {/* Skip to Main Content */}
       <a
         href="#main-content"
@@ -1077,7 +1078,7 @@ export function App() {
       </a>
 
       {/* Desktop Tinted Sidebar */}
-      <aside className="hidden w-60 shrink-0 border-r border-[var(--line)] bg-[var(--surface-1)] lg:sticky lg:top-0 lg:block lg:h-screen">
+      <aside className="hidden w-60 shrink-0 border-r border-[var(--line)] bg-[var(--surface-1)] lg:sticky lg:top-0 lg:block lg:h-dvh lg:overflow-y-auto">
         {renderSidebarContent(false)}
       </aside>
 
@@ -1096,7 +1097,7 @@ export function App() {
             aria-label="Mobile navigation"
             onClick={(e) => e.stopPropagation()}
             onKeyDown={handleMobileDrawerKeyDown}
-            className="h-full w-64 border-r border-[var(--line)] bg-[var(--surface-1)] shadow-2xl"
+            className="h-full w-64 overflow-y-auto border-r border-[var(--line)] bg-[var(--surface-1)] shadow-2xl"
           >
             {renderSidebarContent(true)}
           </aside>
@@ -1252,7 +1253,7 @@ export function App() {
         <main
           id="main-content"
           tabIndex={-1}
-          className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-5 focus:outline-none lg:px-6"
+          className="mx-auto w-full max-w-[1440px] px-4 pt-5 pb-3 focus:outline-none lg:px-6"
         >
           {apiPromptOpen && enginePreference === 'wasm' && (
             <form
@@ -1545,6 +1546,7 @@ export function App() {
             </div>
           )}
         </main>
+        <SiteFooter />
       </div>
 
       {/* Lazy Overlays */}
