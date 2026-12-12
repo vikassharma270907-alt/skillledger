@@ -79,26 +79,19 @@ def test_mcp_stdio_read_only_and_sha_invariance() -> None:
         },
     ]
 
-    proc = subprocess.Popen(
+    proc = subprocess.run(
         cmd,
         cwd=str(ROOT),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        input="".join(json.dumps(req) + "\n" for req in requests),
+        capture_output=True,
         text=True,
         encoding="utf-8",
+        timeout=20,
     )
-    assert proc.stdin is not None
-    for req in requests:
-        proc.stdin.write(json.dumps(req) + "\n")
-    proc.stdin.flush()
-    proc.stdin.close()
-
-    stdout, stderr = proc.communicate(timeout=20)
-    assert proc.returncode == 0, f"MCP server exited with {proc.returncode}: {stderr}"
+    assert proc.returncode == 0, f"MCP server exited with {proc.returncode}: {proc.stderr}"
 
     responses = {}
-    for line in stdout.splitlines():
+    for line in proc.stdout.splitlines():
         line = line.strip()
         if not line:
             continue
