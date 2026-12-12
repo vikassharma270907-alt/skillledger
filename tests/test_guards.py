@@ -5,8 +5,10 @@ from __future__ import annotations
 import subprocess
 import sys
 
+import pytest
 import relate
 
+from skillledger.engine import ReadOnlyViolation, run_readonly_cypher, validate_readonly_cypher
 from tests.conftest import (
     RESULTS_DIR,
     ROOT,
@@ -74,7 +76,7 @@ def test_write_and_unbounded_guards_block_all_statements() -> None:
 
     report_lines: list[str] = [
         "# SkillLedger Write & Safe-Mode Guard Verification",
-        f"store: {STORE_PATH}",
+        f"store: {STORE_PATH.relative_to(ROOT).as_posix()}",
         f"sha256_before: {before_sha}",
         "",
     ]
@@ -126,3 +128,62 @@ def test_write_and_unbounded_guards_block_all_statements() -> None:
     )
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     (RESULTS_DIR / "write_guard.txt").write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+
+
+HARDENED_ATTACK_VECTORS: list[tuple[str, str, bool]] = [
+    # (label, cypher, also_blocked_in_validate_readonly_cypher)
+    (
+        "backtick_legacy_vector_proc",
+        "CALL `db`.index.vector.queryNodes('step_embedding', 5, [0.1]) YIELD node RETURN node LIMIT 5",
+        True,
+    ),
+    (
+        "double_explain_profile",
+        "EXPLAIN PROFILE MATCH (s:Skill) RETURN s.id LIMIT 1",
+        False,  # blocked in mode='RUN' by run_readonly_cypher / CLI; write-free in EXPLAIN mode
+    ),
+    (
+        "double_explain_profile_write",
+        "EXPLAIN PROFILE MATCH (n) DETACH DELETE n",
+        True,
+    ),
+    (
+        "unbounded_unwind_range",
+        "UNWIND range(1, 10000000) AS x RETURN x",
+        True,
+    ),
+    ("unbounded_match", "MATCH (n) RETURN n", True),
+    ("unbounded_varlen", "MATCH (a:Step)-[:DEPENDS_ON*]->(b:Step) RETURN a.id, b.id", True),
+]
+
+
+def test_hardened_python_cypher_guards() -> None:
+    """Verify newly closed attack vectors are blocked by Python guard + CLI."""
+    assert STORE_PATH.exists(), f"Missing store: {STORE_PATH}"
+    expected_sha = read_manifest_sha256()
+    before_sha = sha256_file(STORE_PATH)
+    assert before_sha == expected_sha
+
+    conn = relate.connect(str(STORE_PATH), read_only=True)
+    try:
+        for label, stmt, block_validate in HARDENED_ATTACK_VECTORS:
+            with pytest.raises(ReadOnlyViolation):
+                run_readonly_cypher(STORE_PATH, cypher=stmt, mode="RUN", conn=conn)
+
+            if block_validate:
+                with pytest.raises(ReadOnlyViolation):
+                    validate_readonly_cypher(conn, stmt)
+
+            proc = subprocess.run(
+                [sys.executable, "-m", "skillledger", "cypher", stmt, "--json"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            assert proc.returncode != 0, f"CLI failed to block {label}: {proc.stdout}"
+    finally:
+        conn.close()
+
+    assert sha256_file(STORE_PATH) == before_sha == expected_sha

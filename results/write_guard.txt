@@ -1,6 +1,6 @@
 # SkillLedger Write & Safe-Mode Guard Verification
-store: D:\neo4j hackathon\data\skillledger.rl
-sha256_before: f761978e4f11c0f4ae603e40bdb2830e44421dbffbd310ba3d1942625d8620a5
+store: data/skillledger.rl
+sha256_before: 0005be813641cf1272a2b6d59461878dced7a71a1dd3402fdb9dafb2b9bfd786
 
 [create_node] py_blocked=True cli_blocked=True (rc=6) | semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read
 [merge_node] py_blocked=True cli_blocked=True (rc=6) | semantic error: WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read
@@ -18,5 +18,5 @@ sha256_before: f761978e4f11c0f4ae603e40bdb2830e44421dbffbd310ba3d1942625d8620a5
 statements_tested: 12
 writes_succeeded: 0/10
 cli_safe_blocked: 12/12
-sha256_after:  f761978e4f11c0f4ae603e40bdb2830e44421dbffbd310ba3d1942625d8620a5
+sha256_after:  0005be813641cf1272a2b6d59461878dced7a71a1dd3402fdb9dafb2b9bfd786
 sha256_invariant: True

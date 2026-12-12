@@ -1,6 +1,6 @@
 CALL {
   MATCH (st:Step)
-  WHERE st.deprecated = false
+  WHERE coalesce(st.deprecated, false) = false
   WITH st,
        EXISTS { MATCH (st)-[:EXEMPLIFIED_BY]->(:Example) } AS has_example,
        EXISTS { MATCH (st)-[:GROUNDED_IN]->(:TraceRun) } AS has_trace
@@ -29,9 +29,9 @@ CALL {
   LIMIT 100
   UNION ALL
   MATCH (st:Step)-[cw:CONFLICTS_WITH]->(other:Step)
-  WHERE st.deprecated = false
-    AND other.deprecated = false
-    AND st.id < other.id
+  WHERE coalesce(st.deprecated, false) = false
+    AND coalesce(other.deprecated, false) = false
+    AND (st.id < other.id OR NOT EXISTS { MATCH (other)-[:CONFLICTS_WITH]->(st) })
   RETURN
     'CONFLICT_PAIR' AS audit_kind,
     'CONFLICT_PAIR' AS gap_type,

@@ -21,17 +21,28 @@
       "drift_precision_pct": 0.0,
       "drift_recall_pct": 0.0,
       "drift_f1_pct": 0.0,
-      "avg_latency_ms": 0.71
+      "avg_latency_ms": 1.21
     },
     "skillledger": {
       "label": "C. SkillLedger Hybrid RRF + DEPENDS_ON*0..5 + Topo Sort + Audit",
-      "avg_prompt_tokens": 789.6,
-      "token_reduction_vs_flat_pct": 71.88,
+      "avg_prompt_tokens": 813.6,
+      "token_reduction_vs_flat_pct": 71.03,
       "prereq_recall_pct": 100.0,
       "drift_precision_pct": 100.0,
       "drift_recall_pct": 100.0,
       "drift_f1_pct": 100.0,
-      "avg_latency_ms": 3.51
+      "avg_latency_ms": 6.27
+    },
+    "skillledger_toon": {
+      "label": "D. SkillLedger Hybrid RRF + DEPENDS_ON*0..5 + Topo Sort + TOON Packet",
+      "avg_prompt_tokens": 531.3,
+      "token_reduction_vs_flat_pct": 81.08,
+      "token_reduction_vs_markdown_subgraph_pct": 34.69,
+      "prereq_recall_pct": 100.0,
+      "drift_precision_pct": 100.0,
+      "drift_recall_pct": 100.0,
+      "drift_f1_pct": 100.0,
+      "avg_latency_ms": 6.51
     }
   },
   "honest_edge_cases": {
@@ -40,6 +51,7 @@
     "single_step_skillledger_recall_pct": 100.0,
     "single_step_vector_avg_tokens": 396.2,
     "single_step_skillledger_avg_tokens": 594.0,
+    "single_step_skillledger_toon_avg_tokens": 380.4,
     "multi_hop_task_count": 25,
     "multi_hop_vector_only_recall_pct": 56.0,
     "multi_hop_skillledger_recall_pct": 100.0,
@@ -201,7 +213,9 @@
       "vector_tokens": 344,
       "vector_recall_pct": 12.5,
       "skillledger_tokens": 1702,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 1135,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-02",
@@ -212,7 +226,9 @@
       "vector_tokens": 572,
       "vector_recall_pct": 50.0,
       "skillledger_tokens": 749,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 528,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-03",
@@ -223,7 +239,9 @@
       "vector_tokens": 564,
       "vector_recall_pct": 50.0,
       "skillledger_tokens": 962,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 664,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-04",
@@ -234,7 +252,9 @@
       "vector_tokens": 621,
       "vector_recall_pct": 57.14,
       "skillledger_tokens": 1277,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 883,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-05",
@@ -245,7 +265,9 @@
       "vector_tokens": 572,
       "vector_recall_pct": 33.33,
       "skillledger_tokens": 749,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 528,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-06",
@@ -256,7 +278,9 @@
       "vector_tokens": 429,
       "vector_recall_pct": 80.0,
       "skillledger_tokens": 665,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 425,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-07",
@@ -267,7 +291,9 @@
       "vector_tokens": 403,
       "vector_recall_pct": 33.33,
       "skillledger_tokens": 895,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 555,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-08",
@@ -278,7 +304,9 @@
       "vector_tokens": 512,
       "vector_recall_pct": 50.0,
       "skillledger_tokens": 1675,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 1128,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-09",
@@ -289,7 +317,9 @@
       "vector_tokens": 424,
       "vector_recall_pct": 66.67,
       "skillledger_tokens": 509,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 336,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-10",
@@ -300,7 +330,9 @@
       "vector_tokens": 463,
       "vector_recall_pct": 75.0,
       "skillledger_tokens": 649,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 413,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-11",
@@ -311,7 +343,9 @@
       "vector_tokens": 451,
       "vector_recall_pct": 40.0,
       "skillledger_tokens": 773,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 493,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-12",
@@ -322,7 +356,9 @@
       "vector_tokens": 398,
       "vector_recall_pct": 50.0,
       "skillledger_tokens": 740,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 470,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-13",
@@ -333,7 +369,9 @@
       "vector_tokens": 394,
       "vector_recall_pct": 50.0,
       "skillledger_tokens": 506,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 346,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-14",
@@ -344,7 +382,9 @@
       "vector_tokens": 410,
       "vector_recall_pct": 66.67,
       "skillledger_tokens": 554,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 356,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-15",
@@ -355,7 +395,9 @@
       "vector_tokens": 426,
       "vector_recall_pct": 75.0,
       "skillledger_tokens": 1901,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 1248,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-16",
@@ -366,7 +408,9 @@
       "vector_tokens": 422,
       "vector_recall_pct": 50.0,
       "skillledger_tokens": 921,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 581,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-17",
@@ -376,8 +420,10 @@
       "flat_recall_pct": 100.0,
       "vector_tokens": 392,
       "vector_recall_pct": 60.0,
-      "skillledger_tokens": 656,
-      "skillledger_recall_pct": 100.0
+      "skillledger_tokens": 1374,
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 880,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-18",
@@ -388,7 +434,9 @@
       "vector_tokens": 316,
       "vector_recall_pct": 75.0,
       "skillledger_tokens": 430,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 276,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-19",
@@ -399,7 +447,9 @@
       "vector_tokens": 329,
       "vector_recall_pct": 50.0,
       "skillledger_tokens": 630,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 389,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-20",
@@ -410,7 +460,9 @@
       "vector_tokens": 350,
       "vector_recall_pct": 100.0,
       "skillledger_tokens": 557,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 351,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-21",
@@ -421,7 +473,9 @@
       "vector_tokens": 364,
       "vector_recall_pct": 33.33,
       "skillledger_tokens": 813,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 544,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-22",
@@ -432,7 +486,9 @@
       "vector_tokens": 367,
       "vector_recall_pct": 75.0,
       "skillledger_tokens": 564,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 372,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-23",
@@ -443,7 +499,9 @@
       "vector_tokens": 330,
       "vector_recall_pct": 50.0,
       "skillledger_tokens": 630,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 392,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-24",
@@ -454,7 +512,9 @@
       "vector_tokens": 326,
       "vector_recall_pct": 57.14,
       "skillledger_tokens": 710,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 442,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-25",
@@ -465,7 +525,9 @@
       "vector_tokens": 345,
       "vector_recall_pct": 60.0,
       "skillledger_tokens": 502,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 302,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-26",
@@ -476,7 +538,9 @@
       "vector_tokens": 458,
       "vector_recall_pct": 100.0,
       "skillledger_tokens": 878,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 574,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-27",
@@ -487,7 +551,9 @@
       "vector_tokens": 393,
       "vector_recall_pct": 100.0,
       "skillledger_tokens": 340,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 221,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-28",
@@ -498,7 +564,9 @@
       "vector_tokens": 410,
       "vector_recall_pct": 100.0,
       "skillledger_tokens": 656,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 413,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-29",
@@ -509,7 +577,9 @@
       "vector_tokens": 380,
       "vector_recall_pct": 100.0,
       "skillledger_tokens": 691,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 445,
+      "skillledger_toon_recall_pct": 100.0
     },
     {
       "id": "task-30",
@@ -520,7 +590,9 @@
       "vector_tokens": 340,
       "vector_recall_pct": 100.0,
       "skillledger_tokens": 405,
-      "skillledger_recall_pct": 100.0
+      "skillledger_recall_pct": 100.0,
+      "skillledger_toon_tokens": 249,
+      "skillledger_toon_recall_pct": 100.0
     }
   ]
 }

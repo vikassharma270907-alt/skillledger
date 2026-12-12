@@ -1,4 +1,4 @@
-"""Deterministic benchmark comparing Flat Markdown, Vector-Only, and SkillLedger Hybrid+Graph+Audit."""
+"""Deterministic benchmark comparing Flat Markdown, Vector-Only, and SkillLedger Hybrid+Graph+Audit (Markdown & TOON)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from skillledger.embedder import embed_texts  # noqa: E402
-from skillledger.engine import sanitize_fulltext_query  # noqa: E402
+from skillledger.engine import sanitize_fulltext_query, to_jsonable  # noqa: E402
+from skillledger.toon import compile_recall_packet  # noqa: E402
 
 STORE_PATH = ROOT / "data" / "skillledger.rl"
 EVAL_TASKS_PATH = ROOT / "benchmarks" / "eval_tasks.json"
@@ -242,6 +243,9 @@ def run_benchmark() -> dict[str, Any]:
         sl_tokens_list: list[int] = []
         sl_recalls: list[float] = []
         sl_latencies_ms: list[float] = []
+        toon_tokens_list: list[int] = []
+        toon_recalls: list[float] = []
+        toon_latencies_ms: list[float] = []
 
         per_task: list[dict[str, Any]] = []
 
@@ -279,13 +283,27 @@ def run_benchmark() -> dict[str, Any]:
                 },
             ).fetchall()
             ordered_sl = _topo_order_steps(sl_rows)
-            sl_ms = (time.perf_counter() - t1) * 1000.0
+            sl_core_ms = (time.perf_counter() - t1) * 1000.0
             sl_ids = {r["step_id"] for r in ordered_sl}
+
+            t_md = time.perf_counter()
             sl_tok = count_tokens(_render_skillledger_prompt(ordered_sl))
+            md_render_ms = (time.perf_counter() - t_md) * 1000.0
+            sl_ms = sl_core_ms + md_render_ms
             sl_rec = (len(required & sl_ids) / len(required)) if required else 1.0
             sl_tokens_list.append(sl_tok)
             sl_recalls.append(sl_rec)
             sl_latencies_ms.append(sl_ms)
+
+            # Strategy D: SkillLedger Hybrid RRF + DEPENDS_ON*0..5 + Topo Sort + TOON Packet
+            t_toon = time.perf_counter()
+            ordered_dicts = [to_jsonable(dict(r)) for r in ordered_sl]
+            toon_packet = compile_recall_packet({"task": task["query"], "steps": ordered_dicts}, fmt="toon")
+            toon_tok = int(toon_packet["tokens"])
+            toon_render_ms = (time.perf_counter() - t_toon) * 1000.0
+            toon_tokens_list.append(toon_tok)
+            toon_recalls.append(sl_rec)
+            toon_latencies_ms.append(sl_core_ms + toon_render_ms)
 
             per_task.append(
                 {
@@ -298,6 +316,8 @@ def run_benchmark() -> dict[str, Any]:
                     "vector_recall_pct": round(vec_rec * 100.0, 2),
                     "skillledger_tokens": sl_tok,
                     "skillledger_recall_pct": round(sl_rec * 100.0, 2),
+                    "skillledger_toon_tokens": toon_tok,
+                    "skillledger_toon_recall_pct": round(sl_rec * 100.0, 2),
                 }
             )
 
@@ -309,8 +329,15 @@ def run_benchmark() -> dict[str, Any]:
     avg_flat_tok = sum(flat_tokens_list) / n
     avg_vec_tok = sum(vec_tokens_list) / n
     avg_sl_tok = sum(sl_tokens_list) / n
+    avg_toon_tok = sum(toon_tokens_list) / n
     token_reduction_vs_flat_pct = (
         ((avg_flat_tok - avg_sl_tok) / avg_flat_tok) * 100.0 if avg_flat_tok > 0 else 0.0
+    )
+    toon_reduction_vs_flat_pct = (
+        ((avg_flat_tok - avg_toon_tok) / avg_flat_tok) * 100.0 if avg_flat_tok > 0 else 0.0
+    )
+    toon_reduction_vs_md_pct = (
+        ((avg_sl_tok - avg_toon_tok) / avg_sl_tok) * 100.0 if avg_sl_tok > 0 else 0.0
     )
 
     single_tasks = [t for t in per_task if t["is_single_step"]]
@@ -354,6 +381,17 @@ def run_benchmark() -> dict[str, Any]:
                 "drift_f1_pct": fault_eval["f1_pct"],
                 "avg_latency_ms": round(sum(sl_latencies_ms) / n, 2),
             },
+            "skillledger_toon": {
+                "label": "D. SkillLedger Hybrid RRF + DEPENDS_ON*0..5 + Topo Sort + TOON Packet",
+                "avg_prompt_tokens": round(avg_toon_tok, 1),
+                "token_reduction_vs_flat_pct": round(toon_reduction_vs_flat_pct, 2),
+                "token_reduction_vs_markdown_subgraph_pct": round(toon_reduction_vs_md_pct, 2),
+                "prereq_recall_pct": round((sum(toon_recalls) / n) * 100.0, 2),
+                "drift_precision_pct": fault_eval["precision_pct"],
+                "drift_recall_pct": fault_eval["recall_pct"],
+                "drift_f1_pct": fault_eval["f1_pct"],
+                "avg_latency_ms": round(sum(toon_latencies_ms) / n, 2),
+            },
         },
         "honest_edge_cases": {
             "single_step_task_count": len(single_tasks),
@@ -361,6 +399,7 @@ def run_benchmark() -> dict[str, Any]:
             "single_step_skillledger_recall_pct": _avg([t["skillledger_recall_pct"] for t in single_tasks]),
             "single_step_vector_avg_tokens": _avg([t["vector_tokens"] for t in single_tasks]),
             "single_step_skillledger_avg_tokens": _avg([t["skillledger_tokens"] for t in single_tasks]),
+            "single_step_skillledger_toon_avg_tokens": _avg([t["skillledger_toon_tokens"] for t in single_tasks]),
             "multi_hop_task_count": len(multi_tasks),
             "multi_hop_vector_only_recall_pct": _avg([t["vector_recall_pct"] for t in multi_tasks]),
             "multi_hop_skillledger_recall_pct": _avg([t["skillledger_recall_pct"] for t in multi_tasks]),
@@ -382,6 +421,7 @@ def run_benchmark() -> dict[str, Any]:
     s_a = summary["strategies"]["flat_markdown"]
     s_b = summary["strategies"]["vector_only"]
     s_c = summary["strategies"]["skillledger"]
+    s_d = summary["strategies"]["skillledger_toon"]
     edge = summary["honest_edge_cases"]
 
     table_lines = [
@@ -396,6 +436,7 @@ def run_benchmark() -> dict[str, Any]:
         f"| {s_a['label']} | {s_a['avg_prompt_tokens']} | 0.0% | {s_a['prereq_recall_pct']}% | {s_a['drift_f1_pct']}% | {s_a['avg_latency_ms']} |",
         f"| {s_b['label']} | {s_b['avg_prompt_tokens']} | {round(((s_a['avg_prompt_tokens'] - s_b['avg_prompt_tokens']) / s_a['avg_prompt_tokens']) * 100.0, 2) if s_a['avg_prompt_tokens'] else 0.0}% | {s_b['prereq_recall_pct']}% | {s_b['drift_f1_pct']}% | {s_b['avg_latency_ms']} |",
         f"| {s_c['label']} | {s_c['avg_prompt_tokens']} | {s_c['token_reduction_vs_flat_pct']}% | {s_c['prereq_recall_pct']}% | {s_c['drift_f1_pct']}% | {s_c['avg_latency_ms']} |",
+        f"| {s_d['label']} | {s_d['avg_prompt_tokens']} | {s_d['token_reduction_vs_flat_pct']}% | {s_d['prereq_recall_pct']}% | {s_d['drift_f1_pct']}% | {s_d['avg_latency_ms']} |",
         "",
         "## Honest Edge-Case Breakdown",
         "",

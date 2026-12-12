@@ -1,0 +1,14 @@
+.git/
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+web/node_modules/
+web/dist/
+web/.vite/
+graphify-out/
+.playwright-mcp/
+.vercel/
+.vscode/
+*.log
+tmp_*.rl

@@ -7,8 +7,9 @@
 | Strategy | Avg Prompt Tokens | Token Savings vs Flat | Prerequisite Closure Recall (%) | Drift / Contradiction F1 (%) | Avg Query Latency (ms) |
 |---|---:|---:|---:|---:|---:|
 | A. Flat Whole-Skill Markdown Injection | 2808.0 | 0.0% | 100.0% | 0.0% | 0.0 |
-| B. Vector-Only Top-k Retrieval (k=4, no graph) | 416.8 | 85.16% | 63.34% | 0.0% | 0.71 |
-| C. SkillLedger Hybrid RRF + DEPENDS_ON*0..5 + Topo Sort + Audit | 789.6 | 71.88% | 100.0% | 100.0% | 3.51 |
+| B. Vector-Only Top-k Retrieval (k=4, no graph) | 416.8 | 85.16% | 63.34% | 0.0% | 1.21 |
+| C. SkillLedger Hybrid RRF + DEPENDS_ON*0..5 + Topo Sort + Audit | 813.6 | 71.03% | 100.0% | 100.0% | 6.27 |
+| D. SkillLedger Hybrid RRF + DEPENDS_ON*0..5 + Topo Sort + TOON Packet | 531.3 | 81.08% | 100.0% | 100.0% | 6.51 |
 
 ## Honest Edge-Case Breakdown
 

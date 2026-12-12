@@ -11,6 +11,14 @@
         "--read-only",
         "--safe"
       ]
+    },
+    "skillledger_semantic": {
+      "command": "python",
+      "args": [
+        "-m",
+        "skillledger",
+        "mcp"
+      ]
     }
   }
 }

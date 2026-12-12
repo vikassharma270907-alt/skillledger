@@ -58,13 +58,16 @@ All 6 queries reside in `skillledger/queries/` and satisfy `relate --read-only -
 ### Python CLI (`python -m skillledger`)
 ```bash
 python -m skillledger stats --json
-python -m skillledger recall "Run Cypher 25 vector and fulltext search safely in Relate" --json
+python -m skillledger recall "Run Cypher 25 vector and fulltext search safely in Relate" --mode hybrid --json
+python -m skillledger recall "safe mode" --mode fulltext --json
 python -m skillledger audit --json
-python -m skillledger whatif <flag_id> --json
+python -m skillledger whatif <flag_id> --patch --json
+python -m skillledger patch-preview <flag_id> --json
 python -m skillledger bitemporal <scope> 2026-11-20T00:00:00Z --json
 python -m skillledger explain q01_task_subgraph --json
 python -m skillledger profile q01_task_subgraph --json
 python -m skillledger cypher "MATCH (s:Skill) RETURN s.id LIMIT 10" --json
+python -m skillledger serve --host 127.0.0.1 --port 8000 --reload
 ```
 
 ### Relate CLI Read-Only Query

@@ -11,22 +11,116 @@ import type {
   FlagDriftRow,
   GraphEdgeData,
   GraphNodeData,
+  GroundingSummary,
+  JudgeSelfCheckReport,
   LiveCypherRecord,
+  RepairPatchItem,
+  RepairPreviewPayload,
   SampleTaskEntry,
   SeedBundle,
+  SkillDiffPayload,
+  SkillXRayPayload,
   StepRecallRow,
   TaskSubgraphPayload,
   WhatIfAffectedRow,
   WhatIfPayload,
   WireEnvelope,
 } from './types';
+import type { SkillLedgerEngine } from './engineClient';
 import type { ActiveFlagOption } from './components/Tab3WhatIf';
 import type { ConsolePreset } from './components/Tab4ConsoleBitemporal';
+import { executeJudgeSelfCheck } from './judgeSelfCheck';
+import {
+  buildSkillXRayFromWasm,
+  diffCandidateSkillAgainstBaseline,
+  parseCandidateSkillMarkdown,
+} from './skillDiffWasm';
 import { topologicalOrderSteps } from './utils/topoSort';
 
-const WRITE_KEYWORD_RE = /\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|LOAD\s+CSV)\b/i;
+const WRITE_KEYWORD_RE = /\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|LOAD\s+CSV|FOREACH)\b/i;
 const WRITE_PLAN_OP_RE =
-  /Create|Merge|Delete|DetachDelete|SetProperty|SetLabels|RemoveProperty|RemoveLabels|DropIndex|DropConstraint/i;
+  /Create|Merge|Delete|DetachDelete|SetProperty|SetProperties|SetLabels|RemoveProperty|RemoveLabels|DropIndex|DropConstraint|CreateIndex|CreateConstraint|LoadCsv|Foreach/i;
+
+function stripLeadingComments(cypher: string): string {
+  let s = cypher.trimStart();
+  while (s.length > 0) {
+    if (s.startsWith('//')) {
+      const nl = s.indexOf('\n');
+      s = nl !== -1 ? s.slice(nl + 1).trimStart() : '';
+    } else if (s.startsWith('/*')) {
+      const end = s.indexOf('*/', 2);
+      if (end === -1) return '';
+      s = s.slice(end + 2).trimStart();
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
+function stripCypherStringsAndComments(cypher: string): string {
+  const out: string[] = [];
+  let i = 0;
+  const n = cypher.length;
+  while (i < n) {
+    const ch = cypher[i];
+    const nxt = i + 1 < n ? cypher[i + 1] : '';
+    if (ch === '/' && nxt === '/') {
+      i += 2;
+      while (i < n && cypher[i] !== '\n') i += 1;
+      out.push(' ');
+      continue;
+    }
+    if (ch === '/' && nxt === '*') {
+      i += 2;
+      while (i + 1 < n && !(cypher[i] === '*' && cypher[i + 1] === '/')) i += 1;
+      i = i + 1 < n ? i + 2 : n;
+      out.push(' ');
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i += 1;
+      while (i < n) {
+        const c = cypher[i];
+        if (c === '\\' && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out.push(` ${quote}${quote} `);
+      continue;
+    }
+    if (ch === '`') {
+      i += 1;
+      const ident: string[] = [];
+      while (i < n) {
+        if (cypher[i] === '`') {
+          if (i + 1 < n && cypher[i + 1] === '`') {
+            ident.push('`');
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        ident.push(cypher[i]);
+        i += 1;
+      }
+      // Preserve backticked identifier text so ``CALL `db`...`` or `` `CREATE` `` cannot bypass regex guards
+      out.push(` ${ident.join('')} `);
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join('');
+}
 
 function sanitizeFulltextQuery(raw: string): string {
   const cleaned = raw
@@ -39,8 +133,43 @@ function sanitizeFulltextQuery(raw: string): string {
 let wasmInitialized = false;
 let dbInstance: RelateDb | null = null;
 let cachedBundle: SeedBundle | null = null;
+let cachedStatus: EngineStatus | null = null;
+let bootPromise: Promise<{ status: EngineStatus; bundle: SeedBundle }> | null = null;
+let cachedSkillById: Map<string, Record<string, unknown>> | null = null;
+let cachedStepTitleById: Map<string, string> | null = null;
 let queueTail: Promise<unknown> = Promise.resolve();
 let recordCounter = 0;
+let trapHandler: ((msg: string) => void) | null = null;
+
+function handleWasmTrap(err: unknown): boolean {
+  if (!isWasmTrap(err)) return false;
+  dbInstance = null;
+  bootPromise = null;
+  cachedStatus = null;
+  const msg = err instanceof Error ? err.message : String(err);
+  trapHandler?.(msg);
+  return true;
+}
+
+function getSkillById(bundle: SeedBundle): Map<string, Record<string, unknown>> {
+  if (!cachedSkillById) {
+    cachedSkillById = new Map();
+    for (const sk of bundle.nodes.skills) {
+      cachedSkillById.set(String(sk.id), sk);
+    }
+  }
+  return cachedSkillById;
+}
+
+function getStepTitleById(bundle: SeedBundle): Map<string, string> {
+  if (!cachedStepTitleById) {
+    cachedStepTitleById = new Map();
+    for (const st of bundle.nodes.steps) {
+      cachedStepTitleById.set(String(st.id), String(st.title ?? st.id));
+    }
+  }
+  return cachedStepTitleById;
+}
 
 function enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
   const next = queueTail.then(
@@ -105,6 +234,36 @@ function planContainsWriteOperator(planNode: unknown): string | null {
     }
   }
   return null;
+}
+
+function planHasOuterBound(planNode: unknown): boolean {
+  if (!planNode || typeof planNode !== 'object') return false;
+  const obj = planNode as Record<string, unknown>;
+  let curr: Record<string, unknown> | null =
+    obj.root && typeof obj.root === 'object' ? (obj.root as Record<string, unknown>) : obj;
+
+  const wrapperOps = /^(?:Root|ProduceResults|Projection|Sort|Distinct|Skip)$/i;
+  let depth = 0;
+  while (curr && depth < 16) {
+    const op = String(curr.operator ?? curr.operatorType ?? curr.op ?? '');
+    const details = String(curr.details ?? '').toLowerCase();
+    if (/Limit|Top|Aggregation/i.test(op) || details.includes('limit')) {
+      return true;
+    }
+    const children = Array.isArray(curr.children) ? curr.children : [];
+    if (
+      children.length === 1 &&
+      wrapperOps.test(op) &&
+      children[0] &&
+      typeof children[0] === 'object'
+    ) {
+      curr = children[0] as Record<string, unknown>;
+      depth += 1;
+      continue;
+    }
+    break;
+  }
+  return false;
 }
 
 function resolveQueryKey(bundle: SeedBundle, prefix: string): { key: string; cypher: string } {
@@ -212,14 +371,16 @@ function executeUnsafeSync(
       : dbInstance.execute(cypher, paramsJson);
     return parseWire(raw);
   } catch (err) {
-    if (isWasmTrap(err)) {
-      dbInstance = null;
-    }
+    handleWasmTrap(err);
     throw err;
   }
 }
 
-async function computeStoreDigestSync(): Promise<string> {
+async function computeStoreDigestSync(): Promise<{
+  digest: string;
+  nodeCount: number;
+  relCount: number;
+}> {
   const flagsEnv = executeUnsafeSync(
     'MATCH (f:Flag) RETURN f.id AS id, f.live_status AS live_status, f.required AS required ORDER BY f.id LIMIT 1000',
     null,
@@ -232,21 +393,28 @@ async function computeStoreDigestSync(): Promise<string> {
   );
   const countsEnv = executeUnsafeSync('MATCH (n) RETURN count(n) AS n_count', null, true);
   const relsEnv = executeUnsafeSync('MATCH ()-[r]->() RETURN count(r) AS r_count', null, true);
-  return sha256Hex(
+  const nodeCount = Number(countsEnv.rows[0]?.n_count ?? 0);
+  const relCount = Number(relsEnv.rows[0]?.r_count ?? 0);
+  const digest = await sha256Hex(
     JSON.stringify({
       flags: flagsEnv.rows,
       steps: stepsEnv.rows,
-      n: countsEnv.rows[0]?.n_count ?? 0,
-      r: relsEnv.rows[0]?.r_count ?? 0,
+      n: nodeCount,
+      r: relCount,
     })
   );
+  return { digest, nodeCount, relCount };
 }
 
-export class SkillLedgerWasmEngine {
+export class SkillLedgerWasmEngine implements SkillLedgerEngine {
   private onCypherRecord?: (rec: LiveCypherRecord) => void;
 
-  constructor(onCypherRecord?: (rec: LiveCypherRecord) => void) {
+  constructor(
+    onCypherRecord?: (rec: LiveCypherRecord) => void,
+    onTrap?: (msg: string) => void
+  ) {
     this.onCypherRecord = onCypherRecord;
+    trapHandler = onTrap ?? null;
   }
 
   private emitRecord(
@@ -259,6 +427,12 @@ export class SkillLedgerWasmEngine {
   ): void {
     if (!this.onCypherRecord) return;
     recordCounter += 1;
+    const planCache =
+      typeof env.planCache === 'string'
+        ? env.planCache
+        : typeof env.plan_cache === 'string'
+        ? env.plan_cache
+        : undefined;
     this.onCypherRecord({
       id: `q-${recordCounter}`,
       label,
@@ -267,134 +441,199 @@ export class SkillLedgerWasmEngine {
       params,
       rowCount: env.rows.length,
       elapsedMs: env.elapsed_ms ?? 0,
+      parseMs: typeof env.parse_ms === 'number' ? env.parse_ms : undefined,
+      planMs: typeof env.plan_ms === 'number' ? env.plan_ms : undefined,
+      executeMs: typeof env.execute_ms === 'number' ? env.execute_ms : undefined,
+      planCache,
       mode,
       timestamp: new Date().toISOString(),
       error: env.error,
     });
   }
 
-  async boot(): Promise<{ status: EngineStatus; bundle: SeedBundle }> {
-    const bundleUrl = `${import.meta.env.BASE_URL}seed_bundle.json`;
-    const resp = await fetch(bundleUrl, { cache: 'no-store' });
-    if (!resp.ok) {
-      throw new Error(`Failed to fetch ${bundleUrl}: HTTP ${resp.status}`);
+  async boot(force = false): Promise<{ status: EngineStatus; bundle: SeedBundle }> {
+    if (!force && dbInstance && cachedBundle && cachedStatus) {
+      return { status: cachedStatus, bundle: cachedBundle };
     }
-    const bundle = (await resp.json()) as SeedBundle;
-    cachedBundle = bundle;
+    if (!force && bootPromise) {
+      return bootPromise;
+    }
 
-    return enqueue(async () => {
-      if (!wasmInitialized) {
-        await init({ module_or_path: wasmUrl });
-        wasmInitialized = true;
-      }
+    if (force) {
+      bootPromise = null;
+    }
 
-      if (dbInstance) {
-        try {
-          dbInstance.free();
-        } catch {
-          // ignore cleanup failure
+    const bundleUrl = `${import.meta.env.BASE_URL}seed_bundle.json`;
+
+    const runBoot = async (): Promise<{ status: EngineStatus; bundle: SeedBundle }> => {
+      // Fetch seed_bundle.json and initialize WASM binary in parallel
+      const bundlePromise = fetch(bundleUrl).then(async (resp) => {
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch ${bundleUrl}: HTTP ${resp.status}`);
         }
-        dbInstance = null;
-      }
+        return (await resp.json()) as SeedBundle;
+      });
 
-      const t0 = performance.now();
-      dbInstance = new RelateDb();
-
-      // 1. Apply schema DDL (constraints + range/vector/fulltext indexes)
-      for (const stmt of bundle.schema_ddl ?? []) {
-        const clean = stmt.trim();
-        if (!clean) continue;
-        const ddlEnv = executeUnsafeSync(clean, null);
-        if (ddlEnv.error) {
-          throw new Error(`Schema DDL failed: ${ddlEnv.error}\nStatement: ${clean}`);
+      const wasmReadyPromise = enqueue(async () => {
+        if (!wasmInitialized) {
+          await init({ module_or_path: wasmUrl });
+          wasmInitialized = true;
         }
-      }
+      });
 
-      // 2. Hydrate nodes + relationships inside a single explicit transaction
-      dbInstance.begin();
-      try {
-        const insertNodes = (
-          label: string,
-          rows: Array<Record<string, unknown>>,
-          isStep = false
-        ) => {
-          if (!rows || rows.length === 0) return;
-          const cypher = isStep
-            ? `UNWIND $rows AS row CREATE (n:Step) SET n = row, n.embedding = vector(row.embedding, 384, FLOAT32)`
-            : `UNWIND $rows AS row CREATE (n:${label}) SET n = row`;
-          const env = executeUnsafeSync(cypher, { rows });
-          if (env.error) {
-            throw new Error(`Hydrate :${label} failed: ${env.error}`);
+      const [bundle] = await Promise.all([bundlePromise, wasmReadyPromise]);
+      cachedBundle = bundle;
+      cachedSkillById = null;
+      cachedStepTitleById = null;
+
+      return enqueue(async () => {
+        if (!force && dbInstance && cachedStatus) {
+          return { status: cachedStatus, bundle };
+        }
+
+        if (dbInstance) {
+          try {
+            dbInstance.free();
+          } catch {
+            // ignore cleanup failure
           }
-        };
-
-        insertNodes('Skill', bundle.nodes.skills);
-        insertNodes('Tool', bundle.nodes.tools);
-        insertNodes('Flag', bundle.nodes.flags);
-        insertNodes('Step', bundle.nodes.steps, true);
-        insertNodes('Example', bundle.nodes.examples);
-        insertNodes('Claim', bundle.nodes.claims);
-        insertNodes('TraceRun', bundle.nodes.traces);
-
-        const insertRels = (
-          relType: string,
-          srcLabel: string,
-          dstLabel: string,
-          records: Array<Record<string, unknown>>
-        ) => {
-          if (!records || records.length === 0) return;
-          const batch = records
-            .map((r) => extractEdgeEndpoints(relType, r))
-            .filter((item) => item.src && item.dst);
-          if (batch.length === 0) return;
-          const cypher = `UNWIND $rows AS row MATCH (a:${srcLabel} {id: row.src}), (b:${dstLabel} {id: row.dst}) CREATE (a)-[r:${relType}]->(b) SET r = row.props`;
-          const env = executeUnsafeSync(cypher, { rows: batch });
-          if (env.error) {
-            throw new Error(`Hydrate [:${relType}] failed: ${env.error}`);
-          }
-        };
-
-        insertRels('HAS_STEP', 'Skill', 'Step', bundle.relationships.has_step);
-        insertRels('DEPENDS_ON', 'Step', 'Step', bundle.relationships.depends_on);
-        insertRels('USES_TOOL', 'Step', 'Tool', bundle.relationships.uses_tool);
-        insertRels('REQUIRES_FLAG', 'Step', 'Flag', bundle.relationships.requires_flag);
-        insertRels('HAS_FLAG', 'Tool', 'Flag', bundle.relationships.has_flag);
-        insertRels('EXEMPLIFIED_BY', 'Step', 'Example', bundle.relationships.exemplified_by);
-        insertRels('GROUNDED_IN', 'Step', 'TraceRun', bundle.relationships.grounded_in);
-        insertRels('ASSERTS', 'Step', 'Claim', bundle.relationships.asserts);
-        insertRels('SUPERSEDES', 'Claim', 'Claim', bundle.relationships.supersedes);
-        insertRels('CONFLICTS_WITH', 'Step', 'Step', bundle.relationships.conflicts_with);
-
-        dbInstance.commit();
-      } catch (err) {
-        try {
-          dbInstance.rollback();
-        } catch {
-          // ignore
+          dbInstance = null;
         }
-        throw err;
-      }
 
-      const hydrationMs = performance.now() - t0;
-      const nCountEnv = executeUnsafeSync('MATCH (n) RETURN count(n) AS cnt', null, true);
-      const rCountEnv = executeUnsafeSync('MATCH ()-[r]->() RETURN count(r) AS cnt', null, true);
-      const nodeCount = Number(nCountEnv.rows[0]?.cnt ?? 0);
-      const relCount = Number(rCountEnv.rows[0]?.cnt ?? 0);
-      const storeSha256 = await computeStoreDigestSync();
+        const t0 = performance.now();
+        dbInstance = new RelateDb();
+        dbInstance.setStatementTimeout(5000);
 
-      return {
-        status: {
+        // 1. Apply schema DDL (constraints + range/vector/fulltext indexes)
+        for (const stmt of bundle.schema_ddl ?? []) {
+          const clean = stmt.trim();
+          if (!clean) continue;
+          const ddlEnv = executeUnsafeSync(clean, null);
+          if (ddlEnv.error) {
+            throw new Error(`Schema DDL failed: ${ddlEnv.error}\nStatement: ${clean}`);
+          }
+        }
+
+        // 2. Hydrate nodes + relationships inside a single explicit transaction
+        try {
+          dbInstance.begin();
+        } catch (err) {
+          handleWasmTrap(err);
+          throw err;
+        }
+        try {
+          const insertNodes = (
+            label: string,
+            rows: Array<Record<string, unknown>>,
+            isStep = false
+          ) => {
+            if (!rows || rows.length === 0) return;
+            const cypher = isStep
+              ? `UNWIND $rows AS row CREATE (n:Step) SET n = row, n.embedding = vector(row.embedding, 384, FLOAT32)`
+              : `UNWIND $rows AS row CREATE (n:${label}) SET n = row`;
+            const env = executeUnsafeSync(cypher, { rows });
+            if (env.error) {
+              throw new Error(`Hydrate :${label} failed: ${env.error}`);
+            }
+          };
+
+          insertNodes('Skill', bundle.nodes.skills);
+          insertNodes('Tool', bundle.nodes.tools);
+          insertNodes('Flag', bundle.nodes.flags);
+          insertNodes('Step', bundle.nodes.steps, true);
+          insertNodes('Example', bundle.nodes.examples);
+          insertNodes('Claim', bundle.nodes.claims);
+          insertNodes('TraceRun', bundle.nodes.traces);
+
+          const insertRels = (
+            relType: string,
+            srcLabel: string,
+            dstLabel: string,
+            records: Array<Record<string, unknown>>
+          ) => {
+            if (!records || records.length === 0) return;
+            const batch = records
+              .map((r) => extractEdgeEndpoints(relType, r))
+              .filter((item) => item.src && item.dst);
+            if (batch.length === 0) return;
+            const cypher = `UNWIND $rows AS row MATCH (a:${srcLabel} {id: row.src}), (b:${dstLabel} {id: row.dst}) CREATE (a)-[r:${relType}]->(b) SET r = row.props`;
+            const env = executeUnsafeSync(cypher, { rows: batch });
+            if (env.error) {
+              throw new Error(`Hydrate [:${relType}] failed: ${env.error}`);
+            }
+          };
+
+          insertRels('HAS_STEP', 'Skill', 'Step', bundle.relationships.has_step);
+          insertRels('DEPENDS_ON', 'Step', 'Step', bundle.relationships.depends_on);
+          insertRels('USES_TOOL', 'Step', 'Tool', bundle.relationships.uses_tool);
+          insertRels('REQUIRES_FLAG', 'Step', 'Flag', bundle.relationships.requires_flag);
+          insertRels('HAS_FLAG', 'Tool', 'Flag', bundle.relationships.has_flag);
+          insertRels('EXEMPLIFIED_BY', 'Step', 'Example', bundle.relationships.exemplified_by);
+          insertRels('GROUNDED_IN', 'Step', 'TraceRun', bundle.relationships.grounded_in);
+          insertRels('ASSERTS', 'Step', 'Claim', bundle.relationships.asserts);
+          insertRels('SUPERSEDES', 'Claim', 'Claim', bundle.relationships.supersedes);
+          insertRels('CONFLICTS_WITH', 'Step', 'Step', bundle.relationships.conflicts_with);
+
+          try {
+            dbInstance.commit();
+          } catch (commitErr) {
+            handleWasmTrap(commitErr);
+            throw commitErr;
+          }
+        } catch (err) {
+          if (dbInstance) {
+            try {
+              dbInstance.rollback();
+            } catch (rbErr) {
+              handleWasmTrap(rbErr);
+            }
+          }
+          throw err;
+        }
+
+        const hydrationMs = performance.now() - t0;
+        const { digest: storeSha256, nodeCount, relCount } = await computeStoreDigestSync();
+
+        const status: EngineStatus = {
           state: 'ready',
+          mode: 'wasm',
+          supportsSemanticQuery: false,
           hydrationMs,
           nodeCount,
           relCount,
           storeSha256,
           corpusSha256: bundle.corpus_sha256 ?? storeSha256,
           bundleSource: bundleUrl,
-        },
-        bundle,
-      };
-    });
+        };
+        cachedStatus = status;
+        return { status, bundle };
+      });
+    };
+
+    const pendingBoot = runBoot()
+      .catch(async (err) => {
+        handleWasmTrap(err);
+        cachedStatus = null;
+        cachedBundle = null;
+        await enqueue(() => {
+          if (dbInstance) {
+            try {
+              dbInstance.free();
+            } catch {
+              // ignore cleanup error
+            }
+            dbInstance = null;
+          }
+        });
+        throw err;
+      })
+      .finally(() => {
+        if (bootPromise === pendingBoot) {
+          bootPromise = null;
+        }
+      });
+    bootPromise = pendingBoot;
+    return pendingBoot;
   }
 
   private async ensureReady(): Promise<SeedBundle> {
@@ -554,6 +793,16 @@ LIMIT 40
         : [];
       const score = Number(r.seed_score ?? r.score ?? 0);
       const isSeed = matchedBySeeds.includes(stepId);
+      const toOptionalNum = (v: unknown): number | null | undefined => {
+        if (v === null) return null;
+        if (v === undefined) return undefined;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : undefined;
+      };
+      const vecScore = toOptionalNum(r.vec_score);
+      const ftScore = toOptionalNum(r.ft_score);
+      const vecRank = toOptionalNum(r.vec_rank);
+      const ftRank = toOptionalNum(r.ft_rank);
 
       const existing = stepMap.get(stepId);
       if (!existing) {
@@ -567,6 +816,10 @@ LIMIT 40
           expectStatus: String(r.expect_status ?? 'PASS'),
           tokenCost: Number(r.token_cost ?? 0),
           score,
+          vecScore,
+          ftScore,
+          vecRank,
+          ftRank,
           isSeed,
           tools,
           flags,
@@ -576,6 +829,18 @@ LIMIT 40
       } else {
         existing.score = Math.max(existing.score, score);
         existing.isSeed = existing.isSeed || isSeed;
+        if (vecScore != null) {
+          existing.vecScore = existing.vecScore != null ? Math.max(existing.vecScore, vecScore) : vecScore;
+        }
+        if (ftScore != null) {
+          existing.ftScore = existing.ftScore != null ? Math.max(existing.ftScore, ftScore) : ftScore;
+        }
+        if (vecRank != null) {
+          existing.vecRank = existing.vecRank != null ? Math.min(existing.vecRank, vecRank) : vecRank;
+        }
+        if (ftRank != null) {
+          existing.ftRank = existing.ftRank != null ? Math.min(existing.ftRank, ftRank) : ftRank;
+        }
       }
     }
 
@@ -584,10 +849,7 @@ LIMIT 40
     // Compute token comparisons
     const subgraphTokens = orderedSteps.reduce((acc, s) => acc + s.tokenCost, 0);
     const targetSkillIds = new Set(orderedSteps.map((s) => s.skillId).filter(Boolean));
-    const skillById = new Map<string, Record<string, unknown>>();
-    for (const sk of bundle.nodes.skills) {
-      skillById.set(String(sk.id), sk);
-    }
+    const skillById = getSkillById(bundle);
     let flatSkillTokens = 0;
     for (const sid of targetSkillIds) {
       flatSkillTokens += Number(skillById.get(sid)?.total_tokens ?? 0);
@@ -728,10 +990,7 @@ LIMIT 40
     const q03 = resolveQueryKey(bundle, 'q03');
     const q04 = resolveQueryKey(bundle, 'q04');
 
-    const stepTitleById = new Map<string, string>();
-    for (const st of bundle.nodes.steps) {
-      stepTitleById.set(String(st.id), String(st.title ?? st.id));
-    }
+    const stepTitleById = getStepTitleById(bundle);
 
     return enqueue(async () => {
       const env2 = executeUnsafeSync(q02.cypher, null, true);
@@ -915,12 +1174,34 @@ LIMIT 40
         }
       }
 
+      const trEnv = executeUnsafeSync(
+        `MATCH (tr:TraceRun) RETURN count(tr) AS cnt, avg(coalesce(tr.weight, 1.0)) AS avg_w, sum(CASE WHEN coalesce(tr.weight, 1.0) < 0.7 THEN 1 ELSE 0 END) AS low_conf, sum(CASE WHEN tr.observed_status = 'PASS' THEN 1 ELSE 0 END) AS pass_cnt LIMIT 1`,
+        null,
+        true
+      );
+      const clEnv = executeUnsafeSync(
+        `MATCH (c:Claim) RETURN avg(coalesce(c.grounding_score, 0.0)) AS avg_g LIMIT 1`,
+        null,
+        true
+      );
+      const trRow = trEnv.rows[0] ?? {};
+      const traceCount = Number(trRow.cnt ?? 0);
+      const passCnt = Number(trRow.pass_cnt ?? 0);
+      const groundingSummary: GroundingSummary = {
+        traceCount,
+        avgWeight: Number(Number(trRow.avg_w ?? 0).toFixed(3)),
+        lowConfidenceCount: Number(trRow.low_conf ?? 0),
+        passRatePct: traceCount > 0 ? Number(((passCnt / traceCount) * 100).toFixed(1)) : 0,
+        avgClaimGrounding: Number(Number(clEnv.rows[0]?.avg_g ?? 0).toFixed(3)),
+      };
+
       return {
         flagDrift,
         contradictions,
         coverageAndConflicts,
         nodes: Array.from(nodeMap.values()),
         edges: Array.from(edgeMap.values()),
+        groundingSummary,
       };
     });
   }
@@ -946,24 +1227,29 @@ LIMIT 40
   async runWhatIfSimulation(flagId: string): Promise<WhatIfPayload> {
     const bundle = await this.ensureReady();
     const q05 = resolveQueryKey(bundle, 'q05');
-    const stepTitleById = new Map<string, string>();
-    for (const st of bundle.nodes.steps) {
-      stepTitleById.set(String(st.id), String(st.title ?? st.id));
-    }
+    const stepTitleById = getStepTitleById(bundle);
 
     return enqueue(async () => {
       if (!dbInstance) throw new Error('Relate WASM instance unavailable.');
 
-      const beforeDigest = await computeStoreDigestSync();
+      const { digest: beforeDigest } = await computeStoreDigestSync();
       let liveStatusDuringTx = 'unknown';
       let q05Rows: Array<Record<string, unknown>> = [];
       let flagName = flagId;
 
-      dbInstance.begin();
+      try {
+        dbInstance.begin();
+      } catch (err) {
+        handleWasmTrap(err);
+        throw err;
+      }
       try {
         const mutateCypher = `MATCH (f:Flag {id: $flag_id}) SET f.live_status = 'removed' RETURN f.id AS id, f.name AS name, f.live_status AS live_status`;
         const mutEnv = executeUnsafeSync(mutateCypher, { flag_id: flagId });
         if (mutEnv.error) throw new Error(mutEnv.error);
+        if (!mutEnv.rows || mutEnv.rows.length === 0) {
+          throw new Error(`Flag '${flagId}' not found in WASM store.`);
+        }
         liveStatusDuringTx = String(mutEnv.rows[0]?.live_status ?? 'removed');
         flagName = String(mutEnv.rows[0]?.name ?? flagId);
 
@@ -980,7 +1266,13 @@ LIMIT 40
         if (q05Env.error) throw new Error(q05Env.error);
         q05Rows = q05Env.rows;
       } finally {
-        dbInstance.rollback();
+        if (dbInstance) {
+          try {
+            dbInstance.rollback();
+          } catch (rbErr) {
+            handleWasmTrap(rbErr);
+          }
+        }
       }
 
       const afterEnv = executeUnsafeSync(
@@ -989,7 +1281,7 @@ LIMIT 40
         true
       );
       const liveStatusAfterRollback = String(afterEnv.rows[0]?.live_status ?? 'unknown');
-      const afterDigest = await computeStoreDigestSync();
+      const { digest: afterDigest } = await computeStoreDigestSync();
 
       const affected: WhatIfAffectedRow[] = q05Rows.map((r) => {
         const tierRaw = String(r.impact_tier ?? 'DIRECT_PATCH_REQUIRED');
@@ -1145,7 +1437,11 @@ LIMIT 40
     let parsedParams: Record<string, unknown> = {};
     try {
       const trimmed = paramsJson.trim();
-      parsedParams = trimmed ? (JSON.parse(trimmed) as Record<string, unknown>) : {};
+      const parsed: unknown = trimmed ? JSON.parse(trimmed) : {};
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('$params must be a JSON object (e.g. {"flag_id": "..."})');
+      }
+      parsedParams = parsed as Record<string, unknown>;
     } catch (err) {
       return {
         envelope: {
@@ -1157,10 +1453,69 @@ LIMIT 40
       };
     }
 
-    const stripped = rawCypher.trim().replace(/^(EXPLAIN|PROFILE)\s+/i, '');
+    const withoutLeadingComments = stripLeadingComments(rawCypher);
+    if (mode === 'RUN' && /^(?:EXPLAIN|PROFILE)\b/i.test(withoutLeadingComments)) {
+      const reason =
+        "Stage-1 guard rejected leading EXPLAIN/PROFILE in RUN mode; select EXPLAIN or PROFILE mode explicitly.";
+      const blockedEnv: WireEnvelope = { columns: [], rows: [], stats: {}, error: reason };
+      this.emitRecord('Console Guard Blocked (Mode)', 'console_guard', rawCypher, parsedParams, blockedEnv, 'READ');
+      return { envelope: blockedEnv, guardBlocked: reason };
+    }
 
-    // Stage 1: Write-keyword regex guard
-    const regexHit = WRITE_KEYWORD_RE.exec(stripped);
+    let stripped = withoutLeadingComments;
+    while (/^(?:EXPLAIN|PROFILE)\b/i.test(stripped)) {
+      stripped = stripped.replace(/^(?:EXPLAIN|PROFILE)\b\s*/i, '').trim();
+    }
+    stripped = stripped.replace(/;+\s*$/, '').trim();
+    if (!stripped) {
+      const reason = 'Cypher query cannot be empty.';
+      return {
+        envelope: { columns: [], rows: [], stats: {}, error: reason },
+        guardBlocked: reason,
+      };
+    }
+    const unquoted = stripCypherStringsAndComments(stripped);
+
+    if (unquoted.includes(';')) {
+      const reason = 'Stage-1 guard rejected multiple Cypher statements separated by ";"';
+      const blockedEnv: WireEnvelope = { columns: [], rows: [], stats: {}, error: reason };
+      this.emitRecord('Console Guard Blocked (Multi-Stmt)', 'console_guard', rawCypher, parsedParams, blockedEnv, 'READ');
+      return { envelope: blockedEnv, guardBlocked: reason };
+    }
+
+    if (
+      /\bCYPHER\s+5\b/i.test(unquoted) ||
+      /\bCALL\s+(?:`?apoc`?|`?gds`?|`?db`?\s*\.\s*`?index`?)\s*\./i.test(unquoted)
+    ) {
+      const reason = 'Stage-1 guard rejected legacy CYPHER 5 / apoc / gds / db.index procedure';
+      const blockedEnv: WireEnvelope = { columns: [], rows: [], stats: {}, error: reason };
+      this.emitRecord('Console Guard Blocked (Cypher25)', 'console_guard', rawCypher, parsedParams, blockedEnv, 'READ');
+      return { envelope: blockedEnv, guardBlocked: reason };
+    }
+
+    for (const relMatch of unquoted.matchAll(/(?:-\s*|<\s*-\s*)\[([^\]]*)\](?=\s*-|\s*>)/g)) {
+      const inner = relMatch[1];
+      if (inner.includes('*')) {
+        const bracket = `[${inner}]`;
+        const hopMatch = /\*\s*(?:(\d+)\s*\.\.\s*(\d+)|(\d+))(?!\s*\.\.)/.exec(inner);
+        if (!hopMatch) {
+          const reason = `Safe-mode guard rejected unbounded variable-length path '${bracket}'`;
+          const blockedEnv: WireEnvelope = { columns: [], rows: [], stats: {}, error: reason };
+          this.emitRecord('Console Guard Blocked (Safe-Mode)', 'console_guard', rawCypher, parsedParams, blockedEnv, 'READ');
+          return { envelope: blockedEnv, guardBlocked: reason };
+        }
+        const maxHop = Number(hopMatch[2] ?? hopMatch[3] ?? 0);
+        if (maxHop > 10) {
+          const reason = `Safe-mode guard rejected path hop bound '*${maxHop}' (> 10)`;
+          const blockedEnv: WireEnvelope = { columns: [], rows: [], stats: {}, error: reason };
+          this.emitRecord('Console Guard Blocked (Safe-Mode)', 'console_guard', rawCypher, parsedParams, blockedEnv, 'READ');
+          return { envelope: blockedEnv, guardBlocked: reason };
+        }
+      }
+    }
+
+    // Stage 1: Write-keyword regex guard (on unquoted/comment-stripped text)
+    const regexHit = WRITE_KEYWORD_RE.exec(unquoted);
     if (regexHit) {
       const reason = `Stage-1 regex guard rejected forbidden write keyword: '${regexHit[1]}'`;
       const blockedEnv: WireEnvelope = { columns: [], rows: [], stats: {}, error: reason };
@@ -1179,7 +1534,13 @@ LIMIT 40
       if (!dbInstance) throw new Error('Relate WASM instance unavailable.');
 
       // Stage 2: Plan inspection via db.classify() + EXPLAIN plan tree check
-      const clsRaw = dbInstance.classify(stripped, JSON.stringify(parsedParams));
+      let clsRaw: string;
+      try {
+        clsRaw = dbInstance.classify(stripped, JSON.stringify(parsedParams));
+      } catch (err) {
+        handleWasmTrap(err);
+        throw err;
+      }
       const cls = parseWire(clsRaw);
       if (cls.error) {
         this.emitRecord(
@@ -1192,8 +1553,8 @@ LIMIT 40
         );
         return { envelope: cls };
       }
-      if (cls.queryType && cls.queryType !== 'r') {
-        const reason = `Stage-2 classify/EXPLAIN guard rejected queryType='${cls.queryType}' (expected 'r')`;
+      if (!cls.queryType || cls.queryType !== 'r') {
+        const reason = `Stage-2 classify/EXPLAIN guard rejected queryType='${cls.queryType ?? 'unknown'}' (expected 'r')`;
         const blockedEnv: WireEnvelope = { ...cls, error: reason };
         this.emitRecord(
           'Console Guard Blocked (Plan)',
@@ -1221,6 +1582,23 @@ LIMIT 40
         return { envelope: blockedEnv, guardBlocked: reason };
       }
 
+      const hasMatchOrUnwind = /\b(?:MATCH|UNWIND)\b/i.test(unquoted);
+      const isPureSchemaCall = /^\s*CALL\s+`?db`?\./i.test(unquoted) && !hasMatchOrUnwind;
+      if (hasMatchOrUnwind && !isPureSchemaCall && !planHasOuterBound(cls.plan)) {
+        const reason =
+          'Safe-mode guard rejected unbounded MATCH/UNWIND read; add an outer LIMIT <n> or an aggregating RETURN.';
+        const blockedEnv: WireEnvelope = { ...cls, error: reason };
+        this.emitRecord(
+          'Console Guard Blocked (Safe-Mode)',
+          'console_guard',
+          rawCypher,
+          parsedParams,
+          blockedEnv,
+          'READ'
+        );
+        return { envelope: blockedEnv, guardBlocked: reason };
+      }
+
       // Stage 3: Execute in WASM readOnly access mode
       const execQuery =
         mode === 'EXPLAIN'
@@ -1228,7 +1606,7 @@ LIMIT 40
           : mode === 'PROFILE'
           ? `PROFILE ${stripped}`
           : stripped;
-      const env = executeUnsafeSync(execQuery, parsedParams, mode !== 'EXPLAIN');
+      const env = executeUnsafeSync(execQuery, parsedParams, true);
       this.emitRecord(
         `Console ${mode}`,
         `console_${mode.toLowerCase()}`,
@@ -1239,6 +1617,249 @@ LIMIT 40
       );
       return { envelope: env };
     });
+  }
+
+  async previewRepair(flagId: string): Promise<RepairPreviewPayload> {
+    const bundle = await this.ensureReady();
+    const q02 = resolveQueryKey(bundle, 'q02');
+    const started = performance.now();
+
+    return enqueue(async () => {
+      if (!dbInstance) throw new Error('Relate WASM instance unavailable.');
+
+      const { digest: beforeDigest } = await computeStoreDigestSync();
+      let flagName = flagId;
+      let beforeDriftCount = 0;
+      let afterRepairDriftCount = 0;
+      const repairedPatches: RepairPatchItem[] = [];
+
+      try {
+        dbInstance.begin();
+      } catch (err) {
+        handleWasmTrap(err);
+        throw err;
+      }
+
+      try {
+        const flagMetaEnv = executeUnsafeSync(
+          `MATCH (f:Flag {id: $flag_id}) RETURN f.id AS id, f.name AS name, f.syntax AS syntax, f.live_status AS live_status, f.replacement_flag AS replacement_flag, f.required AS required LIMIT 1`,
+          { flag_id: flagId },
+          true
+        );
+        if (flagMetaEnv.error) throw new Error(flagMetaEnv.error);
+        if (!flagMetaEnv.rows || flagMetaEnv.rows.length === 0) {
+          throw new Error(`Flag '${flagId}' not found in WASM store.`);
+        }
+        const fRow = flagMetaEnv.rows[0];
+        flagName = String(fRow.name ?? flagId);
+        const replacement = fRow.replacement_flag ? String(fRow.replacement_flag) : null;
+        const canonicalSyntax = replacement ?? String(fRow.syntax ?? fRow.name ?? flagName);
+
+        const q02BeforeEnv = executeUnsafeSync(q02.cypher, null, true);
+        if (q02BeforeEnv.error) throw new Error(q02BeforeEnv.error);
+        beforeDriftCount = q02BeforeEnv.rows.length;
+
+        const targetEdgesEnv = executeUnsafeSync(
+          `MATCH (st:Step)-[rf:REQUIRES_FLAG]->(f:Flag {id: $flag_id}) WHERE st.deprecated = false RETURN st.id AS step_id, st.title AS step_title, st.skill_id AS skill_id, rf.documented_syntax AS documented_syntax, rf.line_no AS line_no LIMIT 200`,
+          { flag_id: flagId },
+          true
+        );
+        if (targetEdgesEnv.error) throw new Error(targetEdgesEnv.error);
+
+        for (const r of targetEdgesEnv.rows) {
+          const docSyn = String(r.documented_syntax ?? flagName);
+          if (String(fRow.live_status ?? '') !== 'active' || docSyn !== canonicalSyntax) {
+            repairedPatches.push({
+              stepId: String(r.step_id ?? ''),
+              stepTitle: String(r.step_title ?? r.step_id ?? ''),
+              skillId: String(r.skill_id ?? ''),
+              lineNo: r.line_no != null ? Number(r.line_no) : null,
+              before: docSyn,
+              after: canonicalSyntax,
+              action: replacement
+                ? 'REPLACE_DEPRECATED_SYNTAX'
+                : String(fRow.live_status ?? '') !== 'active'
+                ? 'ACTIVATE_CONTRACT_SYNTAX'
+                : 'ALIGN_FLAG_SYNTAX',
+            });
+          }
+        }
+
+        const missingReqEnv = executeUnsafeSync(
+          `MATCH (st:Step)-[:USES_TOOL]->(:Tool)-[:HAS_FLAG]->(f:Flag {id: $flag_id}) WHERE st.deprecated = false AND f.required = true AND f.live_status = 'active' AND NOT EXISTS { MATCH (st)-[:REQUIRES_FLAG]->(f) } RETURN st.id AS step_id, st.title AS step_title, st.skill_id AS skill_id LIMIT 200`,
+          { flag_id: flagId },
+          true
+        );
+        if (missingReqEnv.error) throw new Error(missingReqEnv.error);
+        for (const r of missingReqEnv.rows) {
+          repairedPatches.push({
+            stepId: String(r.step_id ?? ''),
+            stepTitle: String(r.step_title ?? r.step_id ?? ''),
+            skillId: String(r.skill_id ?? ''),
+            lineNo: null,
+            before: `requires_flags: [...] # missing ${flagName}`,
+            after: `requires_flags: [..., ${flagId}]`,
+            action: 'ADD_REQUIRED_FLAG',
+          });
+        }
+
+        // Apply deterministic in-transaction repair and verify q02 drift reduction
+        const patchCypher = `
+MATCH (f:Flag {id: $flag_id})
+SET f.live_status = 'active',
+    f.name = $canonical,
+    f.syntax = $canonical
+WITH f
+OPTIONAL MATCH (st:Step)-[rf:REQUIRES_FLAG]->(f)
+WHERE st.deprecated = false
+SET rf.documented_syntax = $canonical
+RETURN count(rf) AS patched_edges`.trim();
+        const patchEnv = executeUnsafeSync(patchCypher, {
+          flag_id: flagId,
+          canonical: canonicalSyntax,
+        });
+        if (patchEnv.error) throw new Error(patchEnv.error);
+
+        const bindCypher = `
+MATCH (st:Step)-[:USES_TOOL]->(:Tool)-[:HAS_FLAG]->(f:Flag {id: $flag_id})
+WHERE st.deprecated = false AND f.required = true AND f.live_status = 'active'
+  AND NOT EXISTS { MATCH (st)-[:REQUIRES_FLAG]->(f) }
+CREATE (st)-[:REQUIRES_FLAG {documented_syntax: $canonical}]->(f)
+RETURN count(st) AS bound_edges`.trim();
+        const bindEnv = executeUnsafeSync(bindCypher, {
+          flag_id: flagId,
+          canonical: canonicalSyntax,
+        });
+        if (bindEnv.error) throw new Error(bindEnv.error);
+
+        const q02AfterEnv = executeUnsafeSync(q02.cypher, null, true);
+        this.emitRecord(
+          `Repair Preview (${flagName}) [TX_ROLLBACK]`,
+          'q02_repair_preview',
+          patchCypher,
+          { flag_id: flagId, canonical: canonicalSyntax },
+          q02AfterEnv,
+          'TX_ROLLBACK'
+        );
+        if (q02AfterEnv.error) throw new Error(q02AfterEnv.error);
+        afterRepairDriftCount = q02AfterEnv.rows.length;
+      } finally {
+        if (dbInstance) {
+          try {
+            dbInstance.rollback();
+          } catch (rbErr) {
+            handleWasmTrap(rbErr);
+          }
+        }
+      }
+
+      const { digest: afterDigest } = await computeStoreDigestSync();
+      return {
+        flagId,
+        flagName,
+        beforeDriftCount,
+        afterRepairDriftCount,
+        repairedStepsCount: repairedPatches.length,
+        repairedPatches,
+        beforeDigest,
+        afterDigest,
+        sourceSha256Unchanged: beforeDigest === afterDigest,
+        elapsedMs: Number((performance.now() - started).toFixed(2)),
+      };
+    });
+  }
+
+  async getXray(): Promise<SkillXRayPayload> {
+    await this.ensureReady();
+    const started = performance.now();
+    const auditPayload = await this.runDriftAudit();
+    const cypher = `
+MATCH (s:Skill)
+OPTIONAL MATCH (s)-[:HAS_STEP]->(st:Step)
+WITH s, collect(st) AS steps
+RETURN s.id AS skill_id,
+       s.name AS name,
+       s.domain AS domain,
+       s.version AS version,
+       s.source_file AS source_file,
+       s.total_tokens AS flat_tokens,
+       size(steps) AS step_count,
+       reduce(acc = 0, x IN steps | acc + coalesce(x.token_cost, 0)) AS sum_step_tokens,
+       size([x IN steps WHERE EXISTS { MATCH (x)-[:EXEMPLIFIED_BY]->(:Example) }]) AS steps_with_examples,
+       size([x IN steps WHERE EXISTS { MATCH (x)-[:GROUNDED_IN]->(:TraceRun) }]) AS steps_with_traces,
+       size([x IN steps WHERE EXISTS { MATCH (x)-[:GROUNDED_IN]->(tr:TraceRun) WHERE tr.observed_status = 'PASS' } AND NOT EXISTS { MATCH (x)-[:GROUNDED_IN]->(trf:TraceRun) WHERE trf.observed_status = 'FAIL' }]) AS pass_steps,
+       size([x IN steps WHERE EXISTS { MATCH (x)-[:GROUNDED_IN]->(tr:TraceRun) WHERE tr.observed_status = 'FAIL' }]) AS fail_steps
+ORDER BY s.id ASC
+LIMIT 200`;
+
+    const confCypher = `
+MATCH (s:Skill)-[:HAS_STEP]->(st:Step)-[:GROUNDED_IN]->(tr:TraceRun)
+RETURN s.id AS skill_id, avg(coalesce(tr.weight, 1.0)) AS avg_weight
+LIMIT 200`.trim();
+
+    return enqueue(() => {
+      const env = executeUnsafeSync(cypher.trim(), {}, true);
+      this.emitRecord('Software Design X-Ray', 'skill_xray', cypher.trim(), {}, env, 'READ');
+      if (env.error) throw new Error(env.error);
+      const confEnv = executeUnsafeSync(confCypher, {}, true);
+      const groundingMap = new Map<string, number>();
+      if (!confEnv.error) {
+        for (const row of confEnv.rows) {
+          const sk = String(row.skill_id ?? '');
+          if (sk) groundingMap.set(sk, Number(row.avg_weight ?? 1.0) * 100);
+        }
+      }
+      return buildSkillXRayFromWasm(env.rows, auditPayload, started, groundingMap);
+    });
+  }
+
+  async diffSkill(markdown: string, _filename = 'candidate-skill.md'): Promise<SkillDiffPayload> {
+    await this.ensureReady();
+    const started = performance.now();
+    const parsed = parseCandidateSkillMarkdown(markdown);
+    const stCypher = `
+MATCH (st:Step {skill_id: $sid})
+OPTIONAL MATCH (st)-[dep:DEPENDS_ON]->(pr:Step)
+OPTIONAL MATCH (st)-[:USES_TOOL]->(t:Tool)
+OPTIONAL MATCH (st)-[rf:REQUIRES_FLAG]->(f:Flag)
+OPTIONAL MATCH (st)-[:EXEMPLIFIED_BY]->(ex:Example)
+RETURN st.id AS id,
+       st.title AS title,
+       st.kind AS kind,
+       st.instruction AS instruction,
+       st.done_criteria AS done_criteria,
+       st.expect_status AS expect_status,
+       st.deprecated AS deprecated,
+       st.token_cost AS token_cost,
+       collect(DISTINCT CASE WHEN pr IS NULL THEN NULL ELSE {to: pr.id, kind: coalesce(dep.kind, 'prerequisite')} END) AS depends_on,
+       collect(DISTINCT t.id) AS tools,
+       collect(DISTINCT CASE WHEN f IS NULL THEN NULL ELSE {flag_id: f.id, documented_syntax: coalesce(rf.documented_syntax, f.name)} END) AS flags,
+       collect(DISTINCT ex.id) AS examples
+ORDER BY st.id
+LIMIT 500`.trim();
+    const flCypher =
+      'MATCH (f:Flag) RETURN f.id AS id, f.name AS name, f.live_status AS live_status, f.replacement_flag AS replacement_flag LIMIT 500';
+
+    return enqueue(() => {
+      const stEnv = executeUnsafeSync(stCypher, { sid: parsed.skillId }, true);
+      if (stEnv.error) throw new Error(stEnv.error);
+      const flEnv = executeUnsafeSync(flCypher, {}, true);
+      if (flEnv.error) throw new Error(flEnv.error);
+      this.emitRecord(
+        `Graph Diff (${parsed.skillId})`,
+        'skill_diff',
+        stCypher,
+        { sid: parsed.skillId },
+        stEnv,
+        'READ'
+      );
+      return diffCandidateSkillAgainstBaseline(parsed, stEnv.rows, flEnv.rows, started);
+    });
+  }
+
+  async runJudgeSelfCheck(): Promise<JudgeSelfCheckReport> {
+    const bundle = await this.ensureReady();
+    return executeJudgeSelfCheck(this, bundle, 'wasm');
   }
 
   getConsolePresets(bundle: SeedBundle): ConsolePreset[] {
@@ -1260,16 +1881,32 @@ LIMIT 40
 
     const firstTask = bundle.sample_tasks[0];
     for (const [k, q] of Object.entries(bundle.queries ?? {})) {
-      let paramsJson = '{}';
-      if (k.startsWith('q01') && firstTask) {
-        paramsJson = JSON.stringify({
-          q_vec: firstTask.embedding,
-          q_text: sanitizeFulltextQuery(firstTask.query),
-          k: 6,
-          top_seeds: 4,
+      if (k.startsWith('q01')) {
+        presets.push({
+          id: k,
+          label: k,
+          cypher: [
+            'MATCH (seed:Step)',
+            'SEARCH seed IN (FULLTEXT INDEX step_fulltext FOR $q_text LIMIT $k) SCORE AS f_score',
+            'WHERE coalesce(seed.deprecated, false) = false',
+            'WITH seed, f_score ORDER BY f_score DESC, seed.id ASC LIMIT $top_seeds',
+            'MATCH (seed)-[:DEPENDS_ON*0..5]->(req:Step)',
+            'WHERE coalesce(req.deprecated, false) = false',
+            'RETURN req.id AS step_id, req.skill_id AS skill_id, req.title AS title, max(f_score) AS score, collect(DISTINCT seed.id) AS matched_by_seeds',
+            'ORDER BY score DESC, step_id ASC LIMIT 25',
+          ].join('\n'),
+          paramsJson: JSON.stringify({
+            q_text: sanitizeFulltextQuery(firstTask?.query ?? 'RefCell trap'),
+            k: 6,
+            top_seeds: 4,
+          }),
         });
-      } else if (k.startsWith('q05')) {
-        paramsJson = JSON.stringify({ flag_id: bundle.nodes.flags[0]?.id ?? '' });
+        continue;
+      }
+
+      let paramsJson = '{}';
+      if (k.startsWith('q05')) {
+        paramsJson = JSON.stringify({ flag_id: bundle.nodes.flags[0]?.id ?? 'relate-query--mode' });
       } else if (k.startsWith('q06')) {
         paramsJson = JSON.stringify({ scope: 'all', as_of: '2026-11-20T00:00:00Z' });
       }

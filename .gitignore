@@ -11,10 +11,18 @@ __pycache__/
 web/node_modules/
 web/dist/
 web/.vite/
+*.tsbuildinfo
+
+# Local knowledge graph / browser QA scratch
+graphify-out/
+.playwright-mcp/
 
 # Temp / Scratch Relate stores
 tmp_*.rl
 *.rl.wal
+.relate.lock
+.relate.writer
+data/json_export/wal/
 relate_agent_context.txt
 
 # Local IDE / Antigravity harness artifacts
@@ -31,3 +39,5 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+
+.vercel

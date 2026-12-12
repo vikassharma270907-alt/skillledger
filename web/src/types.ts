@@ -12,6 +12,8 @@ export interface WireEnvelope {
   parse_ms?: number;
   plan_ms?: number;
   execute_ms?: number;
+  planCache?: string;
+  plan_cache?: string;
   plan?: unknown;
   queryType?: string;
 }
@@ -24,6 +26,10 @@ export interface LiveCypherRecord {
   params: Record<string, unknown>;
   rowCount: number;
   elapsedMs: number;
+  parseMs?: number;
+  planMs?: number;
+  executeMs?: number;
+  planCache?: string;
   mode: 'READ' | 'EXPLAIN' | 'PROFILE' | 'TX_ROLLBACK';
   timestamp: string;
   error?: string | null;
@@ -81,6 +87,9 @@ export interface SeedBundle {
 
 export interface EngineStatus {
   state: 'booting' | 'ready' | 'trapped' | 'error';
+  mode: 'wasm' | 'api';
+  supportsSemanticQuery?: boolean;
+  apiBaseUrl?: string;
   hydrationMs: number;
   nodeCount: number;
   relCount: number;
@@ -128,6 +137,10 @@ export interface StepRecallRow {
   expectStatus: string;
   tokenCost: number;
   score: number;
+  vecScore?: number | null;
+  ftScore?: number | null;
+  vecRank?: number | null;
+  ftRank?: number | null;
   isSeed: boolean;
   tools: Array<{ id: string; binary: string; subcommand: string }>;
   flags: Array<{
@@ -141,6 +154,14 @@ export interface StepRecallRow {
   topoOrder: number;
 }
 
+export interface GroundingSummary {
+  traceCount: number;
+  avgWeight: number;
+  lowConfidenceCount: number;
+  passRatePct: number;
+  avgClaimGrounding?: number;
+}
+
 export interface TaskSubgraphPayload {
   steps: StepRecallRow[];
   subgraphTokens: number;
@@ -148,6 +169,7 @@ export interface TaskSubgraphPayload {
   allCorpusFlatTokens: number;
   nodes: GraphNodeData[];
   edges: GraphEdgeData[];
+  groundingSummary?: GroundingSummary;
 }
 
 export interface FlagDriftRow {
@@ -198,6 +220,7 @@ export interface DriftAuditPayload {
   coverageAndConflicts: CoverageAndConflictRow[];
   nodes: GraphNodeData[];
   edges: GraphEdgeData[];
+  groundingSummary?: GroundingSummary;
 }
 
 export interface WhatIfAffectedRow {
@@ -244,4 +267,144 @@ export interface BitemporalClaimRow {
   agentBelievedOnTarget: boolean;
   supersededById: string | null;
   supersededAt: string | null;
+}
+
+export type PromptPacketFormat = 'steps' | 'toon' | 'wikilinks' | 'markdown' | 'json';
+
+export interface RepairPatchItem {
+  stepId: string;
+  stepTitle: string;
+  skillId: string;
+  lineNo: number | null;
+  before: string;
+  after: string;
+  action: string;
+}
+
+export interface RepairPreviewPayload {
+  flagId: string;
+  flagName: string;
+  beforeDriftCount: number;
+  afterRepairDriftCount: number;
+  repairedStepsCount: number;
+  repairedPatches: RepairPatchItem[];
+  beforeDigest: string;
+  afterDigest: string;
+  sourceSha256Unchanged: boolean;
+  elapsedMs: number;
+}
+
+export interface JudgeCheckItem {
+  id: string;
+  label: string;
+  passed: boolean;
+  elapsedMs: number;
+  evidence: string;
+}
+
+export interface JudgeSelfCheckReport {
+  mode: 'wasm' | 'api';
+  allPassed: boolean;
+  totalElapsedMs: number;
+  checkedAt: string;
+  checks: JudgeCheckItem[];
+}
+
+export interface RemediationPatchRow {
+  kind:
+    | 'REPLACE_DEPRECATED_SYNTAX'
+    | 'FIX_FLAG_SEPARATOR'
+    | 'REMOVE_DEPRECATED_FLAG'
+    | 'ALIGN_FLAG_SYNTAX'
+    | 'ADD_REQUIRED_FLAG'
+    | 'RECONCILE_CONTRADICTION';
+  severity: 'critical' | 'high' | 'medium';
+  skillId: string;
+  stepId: string;
+  stepTitle: string;
+  lineNo: number | null;
+  before: string;
+  after: string;
+  reason: string;
+}
+
+export interface SkillXRayRow {
+  skillId: string;
+  name: string;
+  domain: string;
+  version: string;
+  sourceFile: string;
+  flatTokens: number;
+  stepCount: number;
+  sumStepTokens: number;
+  exampleCoveragePct: number;
+  traceCoveragePct: number;
+  tracePassRatePct: number;
+  flagDriftCount: number;
+  undocumentedFlagCount: number;
+  contradictionCount: number;
+  coverageGapCount: number;
+  conflictCount: number;
+  healthScore: number;
+  riskTier: 'critical' | 'attention' | 'healthy';
+  groundingConfidencePct?: number;
+}
+
+export interface SkillXRayPayload {
+  skills: SkillXRayRow[];
+  patches: RemediationPatchRow[];
+  summary: {
+    totalSkills: number;
+    criticalSkills: number;
+    attentionSkills: number;
+    healthySkills: number;
+    avgHealthScore: number;
+    totalPatches: number;
+  };
+  elapsedMs: number;
+}
+
+export interface SkillNodeDiffRow {
+  id: string;
+  title: string;
+  diffStatus: 'ADDED' | 'REMOVED' | 'CHANGED' | 'UNCHANGED';
+  changedFields: string[];
+  tokenDelta: number;
+}
+
+export interface SkillEdgeDiffRow {
+  id: string;
+  source: string;
+  target: string;
+  relType: string;
+  diffStatus: 'ADDED' | 'REMOVED' | 'CHANGED' | 'UNCHANGED';
+  syntax?: string;
+}
+
+export interface DiffContractWarning {
+  stepId: string;
+  flagId: string;
+  severity: 'high' | 'medium';
+  message: string;
+}
+
+export interface SkillDiffPayload {
+  skillId: string;
+  summary: {
+    nodesAdded: number;
+    nodesRemoved: number;
+    nodesChanged: number;
+    nodesUnchanged: number;
+    edgesAdded: number;
+    edgesRemoved: number;
+    edgesChanged: number;
+    tokenDelta: number;
+    contractWarnings: number;
+  };
+  nodeDiffs: SkillNodeDiffRow[];
+  edgeDiffs: SkillEdgeDiffRow[];
+  contractWarnings: DiffContractWarning[];
+  nodes: GraphNodeData[];
+  edges: GraphEdgeData[];
+  elapsedMs: number;
 }

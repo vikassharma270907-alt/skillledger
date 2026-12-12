@@ -3,40 +3,223 @@
 
 @layer base {
   :root {
-    --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color-scheme: dark;
+
+    /* Obsidian Noir & Brushed Graphite Token Spine (Zero-Chroma Grey & Black) */
+    --surface-0: #060607; /* deep obsidian canvas */
+    --surface-1: #0e0e11; /* matte charcoal rail & primary cards */
+    --surface-2: #16161a; /* brushed graphite raised panels & table headers */
+    --surface-3: #202025; /* elevated gunmetal overlays, modals & popovers */
+
+    --line:        #27272c; /* crisp 1px graphite hairlines */
+    --line-strong: #3f3f46; /* titanium interactive borders */
+
+    --text-1: #f4f4f5; /* chalk-white primary ink */
+    --text-2: #a1a1aa; /* cool silver secondary ink (>= 6.5:1 on surface-1) */
+    --text-3: #84848e; /* muted ash labels (>= 4.6:1 on surface-0/1/2) */
+
+    /* Signature Monochrome Accent — Liquid Platinum */
+    --accent:        #f4f4f5;
+    --accent-hover:  #ffffff;
+    --accent-tint:   rgba(244, 244, 245, 0.07);
+    --accent-border: rgba(244, 244, 245, 0.26);
+    --on-accent:     #09090b;
+
+    /* Restrained Semantic Status Accents (High-contrast against noir graphite) */
+    --success:      #4ade80;
+    --success-tint: rgba(74, 222, 128, 0.09);
+    --warning:      #fbbf24;
+    --warning-tint: rgba(251, 191, 36, 0.09);
+    --danger:       #f87171;
+    --danger-tint:  rgba(248, 113, 113, 0.09);
+    --info:         #d4d4d8;
+    --info-tint:    rgba(212, 212, 216, 0.09);
+
+    /* Typography */
+    --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+    /* Shape & Motion */
+    --radius-input: 0.375rem; /* 6px */
+    --radius-card:  0.625rem; /* 10px */
+    --radius-modal: 0.875rem; /* 14px */
+    --duration-fast: 120ms;
+    --duration-base: 180ms;
+    --duration-slow: 280ms;
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  html {
+    scroll-padding-top: 64px;
+    background-color: var(--surface-0);
+    color: var(--text-1);
   }
 
   body {
     font-family: var(--font-sans);
-    background-color: #0b101b;
-    color: #f1f5f9;
+    background-color: var(--surface-0);
+    color: var(--text-1);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
   }
 
-  code, pre, textarea.font-mono, input.font-mono {
+  code, pre, textarea.font-mono, input.font-mono, select.font-mono {
     font-family: var(--font-mono);
+  }
+
+  button, a, [role="tab"], select, input, textarea {
+    touch-action: manipulation;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="option"]:focus-visible,
+  summary:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 }
 
 .mono {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums slashed-zero;
 }
 
-/* Custom subtle scrollbars for dense audit tables and Cypher drawer */
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.scroll-stable {
+  scrollbar-gutter: stable;
+}
+
+/* Noir Architectural Textures & Specular Hairlines */
+.noir-grid-bg {
+  background-color: var(--surface-0);
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.065) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.noir-card {
+  background-color: var(--surface-1);
+  border: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+}
+
+.noir-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-1);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.noir-press {
+  transition: transform var(--duration-fast) var(--ease-out),
+    background-color var(--duration-fast),
+    border-color var(--duration-fast),
+    color var(--duration-fast);
+}
+
+.noir-press:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+/* PhenoTrace-inspired Shimmer, Nudge, and SVG Attribution Animations */
+@keyframes noir-shimmer {
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.noir-skeleton {
+  background: linear-gradient(90deg, #141418, #1d1d22, #141418) 0 0 / 200% 100%;
+  border-radius: 6px;
+  animation: 1.4s linear infinite noir-shimmer;
+}
+
+@keyframes noir-nudge {
+  0% {
+    transform: translateY(8px);
+    opacity: 0.55;
+  }
+  100% {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+.noir-nudge {
+  animation: 0.22s var(--ease-out) 1 both noir-nudge;
+}
+
+@keyframes pg-draw {
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes pg-in {
+  0% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.pg-node {
+  animation: 0.34s var(--ease-out) 0s 1 normal both pg-in;
+}
+
+.pg-edge {
+  fill: none;
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: 0.65s var(--ease-out) 0s 1 normal forwards pg-draw;
+}
+
+/* Subtle monochrome scrollbars */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0f172a;
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #334155;
-  border-radius: 4px;
+  background: #2e2e35;
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: #46464f;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .pg-edge {
+    stroke-dashoffset: 0 !important;
+  }
 }

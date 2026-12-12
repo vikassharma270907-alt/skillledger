@@ -16,7 +16,7 @@ RETURN
   head(direct_step_ids) AS direct_step_id,
   direct_step_ids,
   f.id AS flag_id,
-  f.name AS flag_name,
+  coalesce(f.flag_name, f.name) AS flag_name,
   f.live_status AS flag_live_status,
   f.replacement_flag AS replacement_flag,
   documented_syntax,

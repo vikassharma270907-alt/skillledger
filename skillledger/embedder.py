@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
 import os
-import warnings
+import threading
 from typing import Iterable
 
 # Suppress noisy HuggingFace / tokenizer / progress warnings so `--json` CLI stdout stays clean.
@@ -18,16 +16,14 @@ MODEL_NAME = "BAAI/bge-small-en-v1.5"
 EMBEDDING_DIM = 384
 
 _MODEL_INSTANCE = None
+_MODEL_LOCK = threading.Lock()
 
 
 def _get_model():
     global _MODEL_INSTANCE
     if _MODEL_INSTANCE is None:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            buf_out = io.StringIO()
-            buf_err = io.StringIO()
-            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+        with _MODEL_LOCK:
+            if _MODEL_INSTANCE is None:
                 from fastembed import TextEmbedding
 
                 _MODEL_INSTANCE = TextEmbedding(model_name=MODEL_NAME)
@@ -40,12 +36,7 @@ def embed_texts(texts: Iterable[str], decimals: int | None = None) -> list[list[
     if not text_list:
         return []
     model = _get_model()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        buf_out = io.StringIO()
-        buf_err = io.StringIO()
-        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-            vectors = list(model.embed(text_list))
+    vectors = list(model.embed(text_list))
     result: list[list[float]] = []
     for vec in vectors:
         if decimals is not None:

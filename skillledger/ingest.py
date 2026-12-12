@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,15 +32,38 @@ SEED_BUNDLE_PATH = REPO_ROOT / "web" / "public" / "seed_bundle.json"
 STEP_HEADER_RE = re.compile(r"^##\s+Step:\s+(\S+)\s*$")
 
 
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader rejecting anchor/alias expansion bombs."""
+
+
+def _reject_yaml_alias(loader: Any, node: Any = None) -> Any:
+    raise yaml.YAMLError("YAML aliases are disabled for security.")
+
+
+_NoAliasSafeLoader.compose_node = lambda self, parent, index: (  # type: ignore[method-assign]
+    _reject_yaml_alias(self)
+    if isinstance(self.peek_event(), yaml.AliasEvent)
+    else yaml.SafeLoader.compose_node(self, parent, index)
+)
+
+
+def _safe_load_yaml(text: str) -> Any:
+    return yaml.load(text, Loader=_NoAliasSafeLoader)
+
+
 def find_relate_exe() -> str:
     """Resolve Relate v1.6.0 CLI binary path."""
     on_path = shutil.which("relate")
     if on_path:
         return on_path
-    win_default = Path(os.path.expandvars(r"%LOCALAPPDATA%\Programs\relate\relate.exe"))
-    if win_default.exists():
-        return str(win_default)
-    raise FileNotFoundError("relate CLI binary not found on PATH or %LOCALAPPDATA%\\Programs\\relate\\relate.exe")
+    for candidate in (
+        Path.home() / ".local" / "bin" / "relate",
+        Path("/usr/local/bin/relate"),
+        Path(os.path.expandvars(r"%LOCALAPPDATA%\Programs\relate\relate.exe")),
+    ):
+        if candidate.exists():
+            return str(candidate)
+    raise FileNotFoundError("relate CLI binary not found on PATH, ~/.local/bin/relate, or %LOCALAPPDATA%\\Programs\\relate\\relate.exe")
 
 
 def load_schema_statements() -> list[str]:
@@ -71,6 +95,12 @@ def _extract_markdown_section(lines: list[str], heading: str) -> str:
     return "\n".join(collected).strip()
 
 
+def _require_str(val: Any, field: str) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Field '{field}' must be a non-empty string.")
+    return val
+
+
 def _find_flag_line_no(
     file_lines: list[str],
     section_start_idx: int,
@@ -78,21 +108,265 @@ def _find_flag_line_no(
     yaml_end_idx: int,
     documented_syntax: str,
 ) -> int:
-    """Find 1-based line number of documented_syntax within the step's markdown section (preferring prose/example)."""
+    """Find 1-based line number of documented_syntax within the step's markdown section using token boundaries."""
     needle = documented_syntax.strip()
     if needle:
+        left_b = r"(?<![A-Za-z0-9_=-])" if (needle[0].isalnum() or needle[0] == "-") else ""
+        right_b = r"(?![A-Za-z0-9_=-])" if (needle[-1].isalnum() or needle[-1] == "-") else ""
+        pattern = re.compile(f"{left_b}{re.escape(needle)}{right_b}")
         for idx in range(yaml_end_idx + 1, section_end_idx):
-            if needle in file_lines[idx]:
+            if pattern.search(file_lines[idx]):
                 return idx + 1
         for idx in range(section_start_idx, section_end_idx):
-            if needle in file_lines[idx]:
+            if pattern.search(file_lines[idx]):
                 return idx + 1
     return section_start_idx + 1
 
 
-def parse_corpus() -> dict[str, Any]:
+def parse_skill_markdown(
+    raw: str,
+    rel_source: str,
+    seen_examples: set[str] | None = None,
+    seen_claims: set[str] | None = None,
+) -> dict[str, Any]:
+    """Parse and validate a single Skill Markdown file into typed skill/step/edge records."""
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError(f"Missing YAML frontmatter in {rel_source}")
+    fm_end = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            fm_end = idx
+            break
+    if fm_end is None:
+        raise ValueError(f"Unterminated YAML frontmatter in {rel_source}")
+
+    try:
+        fm = _safe_load_yaml("\n".join(lines[1:fm_end])) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML frontmatter in {rel_source}: {exc}") from exc
+    if not isinstance(fm, dict) or not isinstance(fm.get("id"), str) or not fm["id"].strip() or not isinstance(fm.get("name"), str) or not fm["name"].strip():
+        raise ValueError(f"Skill frontmatter in {rel_source} must define non-empty string 'id' and 'name'.")
+
+    skill_id = fm["id"].strip()
+    skill_record = {
+        "id": skill_id,
+        "name": fm["name"].strip(),
+        "version": str(fm.get("version") or "1.0"),
+        "domain": str(fm.get("domain") or "general"),
+        "source_file": rel_source,
+        "summary": str(fm.get("summary") or ""),
+        "total_tokens": estimate_tokens(raw),
+        "status": str(fm.get("status") or "active"),
+        "updated_at": str(fm.get("updated_at") or "2026-12-01T00:00:00Z"),
+    }
+
+    local_examples = seen_examples if seen_examples is not None else set()
+    local_claims = seen_claims if seen_claims is not None else set()
+
+    steps: list[dict[str, Any]] = []
+    examples: list[dict[str, Any]] = []
+    claims: list[dict[str, Any]] = []
+    has_step: list[dict[str, Any]] = []
+    depends_on: list[dict[str, Any]] = []
+    uses_tool: list[dict[str, Any]] = []
+    requires_flag: list[dict[str, Any]] = []
+    exemplified_by: list[dict[str, Any]] = []
+    asserts_edges: list[dict[str, Any]] = []
+    supersedes_edges: list[dict[str, Any]] = []
+    conflicts_with: list[dict[str, Any]] = []
+    step_embed_texts: list[str] = []
+
+    step_starts: list[tuple[int, str]] = []
+    for idx in range(fm_end + 1, len(lines)):
+        m = STEP_HEADER_RE.match(lines[idx].strip())
+        if m:
+            step_starts.append((idx, m.group(1)))
+
+    if not step_starts:
+        raise ValueError(f"Skill {rel_source} must contain at least one '## Step: <id>' section.")
+
+    for pos, (sec_start, header_step_id) in enumerate(step_starts):
+        sec_end = step_starts[pos + 1][0] if pos + 1 < len(step_starts) else len(lines)
+        sec_lines = lines[sec_start:sec_end]
+
+        yaml_start_rel = None
+        yaml_end_rel = None
+        for r_idx, line in enumerate(sec_lines):
+            if yaml_start_rel is None and line.strip().startswith("```yaml"):
+                yaml_start_rel = r_idx
+            elif yaml_start_rel is not None and line.strip() == "```":
+                yaml_end_rel = r_idx
+                break
+        if yaml_start_rel is None or yaml_end_rel is None:
+            raise ValueError(f"Missing ```yaml block in {rel_source} step {header_step_id}")
+
+        try:
+            meta = _safe_load_yaml("\n".join(sec_lines[yaml_start_rel + 1 : yaml_end_rel])) or {}
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid YAML in {rel_source} step {header_step_id}: {exc}") from exc
+        if not isinstance(meta, dict) or not isinstance(meta.get("title"), str) or not meta["title"].strip() or not isinstance(meta.get("kind"), str) or not meta["kind"].strip():
+            raise ValueError(f"Step {header_step_id} in {rel_source} must define non-empty string 'title' and 'kind'.")
+
+        try:
+            raw_step_id = meta.get("id")
+            if raw_step_id is not None and (not isinstance(raw_step_id, str) or not raw_step_id.strip()):
+                raise ValueError("Step 'id' must be a non-empty string.")
+            step_id = raw_step_id.strip() if isinstance(raw_step_id, str) else header_step_id
+            body_lines = sec_lines[yaml_end_rel + 1 :]
+            instruction = _extract_markdown_section(body_lines, "Instruction")
+            done_criteria = _extract_markdown_section(body_lines, "Done Criteria")
+            step_section_text = "\n".join(sec_lines)
+            token_cost = estimate_tokens(step_section_text)
+
+            step_record = {
+                "id": step_id,
+                "skill_id": skill_id,
+                "title": meta["title"].strip(),
+                "kind": meta["kind"].strip(),
+                "order": int(meta.get("order") or 0),
+                "instruction": instruction,
+                "done_criteria": done_criteria,
+                "expect_status": str(meta.get("expect_status") or "PASS"),
+                "token_cost": token_cost,
+                "deprecated": bool(meta.get("deprecated", False)),
+            }
+            steps.append(step_record)
+            step_embed_texts.append(f"{skill_record['name']} | {step_record['title']} | {instruction} | {done_criteria}")
+            has_step.append({"skill_id": skill_id, "step_id": step_id, "order": step_record["order"]})
+
+            for dep in meta.get("depends_on") or []:
+                if not isinstance(dep, dict):
+                    raise ValueError("depends_on entry must be a mapping.")
+                depends_on.append(
+                    {
+                        "from_step_id": step_id,
+                        "to_step_id": _require_str(dep.get("step_id"), "depends_on[].step_id"),
+                        "kind": dep.get("kind") or "prerequisite",
+                        "reason": dep.get("reason") or "",
+                    }
+                )
+
+            for ut in meta.get("uses_tools") or []:
+                if not isinstance(ut, dict):
+                    raise ValueError("uses_tools entry must be a mapping.")
+                uses_tool.append(
+                    {
+                        "step_id": step_id,
+                        "tool_id": _require_str(ut.get("tool_id"), "uses_tools[].tool_id"),
+                        "role": ut.get("role") or "primary",
+                    }
+                )
+
+            for rf in meta.get("requires_flags") or []:
+                if not isinstance(rf, dict):
+                    raise ValueError("requires_flags entry must be a mapping.")
+                doc_syn = _require_str(rf.get("documented_syntax"), "requires_flags[].documented_syntax")
+                line_no = _find_flag_line_no(
+                    lines,
+                    section_start_idx=sec_start,
+                    section_end_idx=sec_end,
+                    yaml_end_idx=sec_start + yaml_end_rel,
+                    documented_syntax=doc_syn,
+                )
+                requires_flag.append(
+                    {
+                        "step_id": step_id,
+                        "flag_id": _require_str(rf.get("flag_id"), "requires_flags[].flag_id"),
+                        "documented_syntax": doc_syn,
+                        "line_no": int(line_no),
+                    }
+                )
+
+            for ex in meta.get("examples") or []:
+                if not isinstance(ex, dict):
+                    raise ValueError("examples entry must be a mapping.")
+                ex_id = _require_str(ex.get("id"), "examples[].id")
+                if ex_id not in local_examples:
+                    local_examples.add(ex_id)
+                    cmd = ex.get("command") or ""
+                    out = ex.get("expected_output") or ""
+                    examples.append(
+                        {
+                            "id": ex_id,
+                            "title": ex.get("title") or ex_id,
+                            "command": cmd,
+                            "expected_output": out,
+                            "exit_code": int(ex.get("exit_code", 0)),
+                            "verified_at": str(ex.get("verified_at") or "2026-12-01T00:00:00Z"),
+                            "token_cost": estimate_tokens(f"{cmd}\n{out}"),
+                        }
+                    )
+                exemplified_by.append({"step_id": step_id, "example_id": ex_id})
+
+            for cl in meta.get("claims") or []:
+                if not isinstance(cl, dict):
+                    raise ValueError("claims entry must be a mapping.")
+                cid = _require_str(cl.get("id"), "claims[].id")
+                if cid not in local_claims:
+                    local_claims.add(cid)
+                    claims.append(
+                        {
+                            "id": cid,
+                            "text": _require_str(cl.get("text"), "claims[].text"),
+                            "scope": _require_str(cl.get("scope"), "claims[].scope"),
+                            "valid_from": _require_str(str(cl.get("valid_from") or ""), "claims[].valid_from"),
+                            "valid_to": str(cl["valid_to"]) if cl.get("valid_to") else None,
+                            "recorded_at": _require_str(str(cl.get("recorded_at") or ""), "claims[].recorded_at"),
+                            "closed_at": str(cl["closed_at"]) if cl.get("closed_at") else None,
+                            "grounding_score": float(cl.get("grounding_score", 0.5)),
+                        }
+                    )
+                asserts_edges.append({"step_id": step_id, "claim_id": cid})
+                for sup in cl.get("supersedes") or []:
+                    if not isinstance(sup, dict):
+                        raise ValueError("supersedes entry must be a mapping.")
+                    supersedes_edges.append(
+                        {
+                            "newer_claim_id": cid,
+                            "older_claim_id": _require_str(sup.get("claim_id"), "supersedes[].claim_id"),
+                            "at": _require_str(str(sup.get("at") or ""), "supersedes[].at"),
+                        }
+                    )
+
+            for cw in meta.get("conflicts_with") or []:
+                if not isinstance(cw, dict):
+                    raise ValueError("conflicts_with entry must be a mapping.")
+                conflicts_with.append(
+                    {
+                        "from_step_id": step_id,
+                        "to_step_id": _require_str(cw.get("step_id"), "conflicts_with[].step_id"),
+                        "reason": cw.get("reason") or "",
+                        "severity": cw.get("severity") or "medium",
+                    }
+                )
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise ValueError(f"Malformed step metadata in {rel_source} step {header_step_id}: {exc}") from exc
+
+    return {
+        "skill": skill_record,
+        "steps": steps,
+        "examples": examples,
+        "claims": claims,
+        "has_step": has_step,
+        "depends_on": depends_on,
+        "uses_tool": uses_tool,
+        "requires_flag": requires_flag,
+        "exemplified_by": exemplified_by,
+        "asserts": asserts_edges,
+        "supersedes": supersedes_edges,
+        "conflicts_with": conflicts_with,
+        "step_embed_texts": step_embed_texts,
+    }
+
+
+def parse_corpus(corpus_dir: Path = CORPUS_DIR, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     """Deterministically parse tools.json, skills/*.md, and traces.jsonl into typed node/edge records."""
-    tools_payload = json.loads(TOOLS_JSON.read_text(encoding="utf-8"))
+    tools_json = corpus_dir / "tools.json"
+    skills_dir = corpus_dir / "skills"
+    traces_jsonl = corpus_dir / "traces.jsonl"
+
+    tools_payload = json.loads(tools_json.read_text(encoding="utf-8"))
     tools: list[dict[str, Any]] = []
     flags: list[dict[str, Any]] = []
     has_flag: list[dict[str, Any]] = []
@@ -143,182 +417,61 @@ def parse_corpus() -> dict[str, Any]:
     seen_claims: set[str] = set()
     step_embed_texts: list[str] = []
 
-    for md_path in sorted(SKILLS_DIR.glob("*.md")):
+    seen_skills: set[str] = set()
+    seen_steps: set[str] = set()
+    for md_path in sorted(skills_dir.glob("*.md")):
         raw = md_path.read_text(encoding="utf-8")
-        lines = raw.splitlines()
-        if not lines or lines[0].strip() != "---":
-            raise ValueError(f"Missing YAML frontmatter in {md_path}")
-        fm_end = None
-        for idx in range(1, len(lines)):
-            if lines[idx].strip() == "---":
-                fm_end = idx
-                break
-        if fm_end is None:
-            raise ValueError(f"Unterminated YAML frontmatter in {md_path}")
-
-        fm = yaml.safe_load("\n".join(lines[1:fm_end])) or {}
-        rel_source = md_path.relative_to(REPO_ROOT).as_posix()
-        skill_id = fm["id"]
-        skills.append(
-            {
-                "id": skill_id,
-                "name": fm["name"],
-                "version": str(fm.get("version") or "1.0"),
-                "domain": fm.get("domain") or "general",
-                "source_file": rel_source,
-                "summary": fm.get("summary") or "",
-                "total_tokens": estimate_tokens(raw),
-                "status": fm.get("status") or "active",
-                "updated_at": str(fm.get("updated_at") or "2026-12-01T00:00:00Z"),
-            }
+        try:
+            rel_source = md_path.relative_to(repo_root).as_posix()
+            if not rel_source.startswith("data/"):
+                rel_source = f"data/corpus/skills/{md_path.name}"
+        except ValueError:
+            rel_source = f"data/corpus/skills/{md_path.name}"
+        parsed = parse_skill_markdown(
+            raw,
+            rel_source=rel_source,
+            seen_examples=seen_examples,
+            seen_claims=seen_claims,
         )
-
-        # Locate all `## Step: <id>` headers
-        step_starts: list[tuple[int, str]] = []
-        for idx in range(fm_end + 1, len(lines)):
-            m = STEP_HEADER_RE.match(lines[idx].strip())
-            if m:
-                step_starts.append((idx, m.group(1)))
-
-        for pos, (sec_start, header_step_id) in enumerate(step_starts):
-            sec_end = step_starts[pos + 1][0] if pos + 1 < len(step_starts) else len(lines)
-            sec_lines = lines[sec_start:sec_end]
-
-            yaml_start_rel = None
-            yaml_end_rel = None
-            for r_idx, line in enumerate(sec_lines):
-                if yaml_start_rel is None and line.strip().startswith("```yaml"):
-                    yaml_start_rel = r_idx
-                elif yaml_start_rel is not None and line.strip() == "```":
-                    yaml_end_rel = r_idx
-                    break
-            if yaml_start_rel is None or yaml_end_rel is None:
-                raise ValueError(f"Missing ```yaml block in {md_path} step {header_step_id}")
-
-            meta = yaml.safe_load("\n".join(sec_lines[yaml_start_rel + 1 : yaml_end_rel])) or {}
-            step_id = meta.get("id") or header_step_id
-            body_lines = sec_lines[yaml_end_rel + 1 :]
-            instruction = _extract_markdown_section(body_lines, "Instruction")
-            done_criteria = _extract_markdown_section(body_lines, "Done Criteria")
-            step_section_text = "\n".join(sec_lines)
-            token_cost = estimate_tokens(step_section_text)
-
-            step_record = {
-                "id": step_id,
-                "skill_id": skill_id,
-                "title": meta["title"],
-                "kind": meta["kind"],
-                "order": int(meta.get("order") or 0),
-                "instruction": instruction,
-                "done_criteria": done_criteria,
-                "expect_status": meta.get("expect_status") or "PASS",
-                "token_cost": token_cost,
-                "deprecated": bool(meta.get("deprecated", False)),
-            }
-            steps.append(step_record)
-            step_embed_texts.append(f"{fm['name']} | {meta['title']} | {instruction} | {done_criteria}")
-
-            has_step.append({"skill_id": skill_id, "step_id": step_id, "order": step_record["order"]})
-
-            for dep in meta.get("depends_on") or []:
-                depends_on.append(
-                    {
-                        "from_step_id": step_id,
-                        "to_step_id": dep["step_id"],
-                        "kind": dep.get("kind") or "prerequisite",
-                        "reason": dep.get("reason") or "",
-                    }
-                )
-
-            for ut in meta.get("uses_tools") or []:
-                uses_tool.append(
-                    {
-                        "step_id": step_id,
-                        "tool_id": ut["tool_id"],
-                        "role": ut.get("role") or "primary",
-                    }
-                )
-
-            for rf in meta.get("requires_flags") or []:
-                doc_syn = rf["documented_syntax"]
-                line_no = _find_flag_line_no(
-                    lines,
-                    section_start_idx=sec_start,
-                    section_end_idx=sec_end,
-                    yaml_end_idx=sec_start + yaml_end_rel,
-                    documented_syntax=doc_syn,
-                )
-                requires_flag.append(
-                    {
-                        "step_id": step_id,
-                        "flag_id": rf["flag_id"],
-                        "documented_syntax": doc_syn,
-                        "line_no": int(line_no),
-                    }
-                )
-
-            for ex in meta.get("examples") or []:
-                ex_id = ex["id"]
-                if ex_id not in seen_examples:
-                    seen_examples.add(ex_id)
-                    cmd = ex.get("command") or ""
-                    out = ex.get("expected_output") or ""
-                    examples.append(
-                        {
-                            "id": ex_id,
-                            "title": ex.get("title") or ex_id,
-                            "command": cmd,
-                            "expected_output": out,
-                            "exit_code": int(ex.get("exit_code", 0)),
-                            "verified_at": str(ex.get("verified_at") or "2026-12-01T00:00:00Z"),
-                            "token_cost": estimate_tokens(f"{cmd}\n{out}"),
-                        }
-                    )
-                exemplified_by.append({"step_id": step_id, "example_id": ex_id})
-
-            for cl in meta.get("claims") or []:
-                cid = cl["id"]
-                if cid not in seen_claims:
-                    seen_claims.add(cid)
-                    claims.append(
-                        {
-                            "id": cid,
-                            "text": cl["text"],
-                            "scope": cl["scope"],
-                            "valid_from": str(cl["valid_from"]),
-                            "valid_to": str(cl["valid_to"]) if cl.get("valid_to") else None,
-                            "recorded_at": str(cl["recorded_at"]),
-                            "closed_at": str(cl["closed_at"]) if cl.get("closed_at") else None,
-                            "grounding_score": float(cl.get("grounding_score", 0.5)),
-                        }
-                    )
-                asserts_edges.append({"step_id": step_id, "claim_id": cid})
-                for sup in cl.get("supersedes") or []:
-                    supersedes_edges.append(
-                        {
-                            "newer_claim_id": cid,
-                            "older_claim_id": sup["claim_id"],
-                            "at": str(sup["at"]),
-                        }
-                    )
-
-            for cw in meta.get("conflicts_with") or []:
-                conflicts_with.append(
-                    {
-                        "from_step_id": step_id,
-                        "to_step_id": cw["step_id"],
-                        "reason": cw.get("reason") or "",
-                        "severity": cw.get("severity") or "medium",
-                    }
-                )
+        sk_id = parsed["skill"]["id"]
+        if sk_id in seen_skills:
+            raise FileExistsError(f"Duplicate skill id '{sk_id}' across corpus files.")
+        seen_skills.add(sk_id)
+        for st in parsed["steps"]:
+            if st["id"] in seen_steps:
+                raise FileExistsError(f"Duplicate step id '{st['id']}' across corpus files.")
+            seen_steps.add(st["id"])
+        skills.append(parsed["skill"])
+        steps.extend(parsed["steps"])
+        examples.extend(parsed["examples"])
+        claims.extend(parsed["claims"])
+        has_step.extend(parsed["has_step"])
+        depends_on.extend(parsed["depends_on"])
+        uses_tool.extend(parsed["uses_tool"])
+        requires_flag.extend(parsed["requires_flag"])
+        exemplified_by.extend(parsed["exemplified_by"])
+        asserts_edges.extend(parsed["asserts"])
+        supersedes_edges.extend(parsed["supersedes"])
+        conflicts_with.extend(parsed["conflicts_with"])
+        step_embed_texts.extend(parsed["step_embed_texts"])
 
     traces: list[dict[str, Any]] = []
     grounded_in: list[dict[str, Any]] = []
-    for line in TRACES_JSONL.read_text(encoding="utf-8").splitlines():
+    for line_no, line in enumerate(traces_jsonl.read_text(encoding="utf-8").splitlines(), start=1):
         s = line.strip()
         if not s:
             continue
-        rec = json.loads(s)
+        try:
+            rec = json.loads(s)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in {traces_jsonl} line {line_no}: {exc}") from exc
+        if not isinstance(rec, dict):
+            raise ValueError(f"Trace record in {traces_jsonl} line {line_no} must be a JSON object.")
+        for req_key in ("id", "step_id", "observed_status"):
+            if not isinstance(rec.get(req_key), str) or not rec[req_key].strip():
+                raise ValueError(
+                    f"Trace record in {traces_jsonl} line {line_no} missing non-empty string '{req_key}'."
+                )
         traces.append(
             {
                 "id": rec["id"],
@@ -340,6 +493,38 @@ def parse_corpus() -> dict[str, Any]:
                 "verified_at": str(rec.get("verified_at") or rec.get("executed_at") or "2026-12-01T00:00:00Z"),
             }
         )
+
+    skill_ids = {s["id"] for s in skills}
+    step_ids = {s["id"] for s in steps}
+    tool_ids = {t["id"] for t in tools}
+    flag_ids = {f["id"] for f in flags}
+    example_ids = {e["id"] for e in examples}
+    claim_ids = {c["id"] for c in claims}
+    trace_ids = {tr["id"] for tr in traces}
+
+    ref_checks: list[tuple[str, list[dict[str, Any]], str, set[str], str, set[str]]] = [
+        ("has_step", has_step, "skill_id", skill_ids, "step_id", step_ids),
+        ("depends_on", depends_on, "from_step_id", step_ids, "to_step_id", step_ids),
+        ("uses_tool", uses_tool, "step_id", step_ids, "tool_id", tool_ids),
+        ("requires_flag", requires_flag, "step_id", step_ids, "flag_id", flag_ids),
+        ("exemplified_by", exemplified_by, "step_id", step_ids, "example_id", example_ids),
+        ("grounded_in", grounded_in, "step_id", step_ids, "trace_id", trace_ids),
+        ("asserts", asserts_edges, "step_id", step_ids, "claim_id", claim_ids),
+        ("supersedes", supersedes_edges, "newer_claim_id", claim_ids, "older_claim_id", claim_ids),
+        ("conflicts_with", conflicts_with, "from_step_id", step_ids, "to_step_id", step_ids),
+    ]
+    for rel_name, rows, src_key, src_known, dst_key, dst_known in ref_checks:
+        for row in rows:
+            src_val = row.get(src_key)
+            dst_val = row.get(dst_key)
+            if src_val not in src_known:
+                raise ValueError(
+                    f"Dangling reference in {rel_name}: unknown {src_key} '{src_val}' (target {dst_key}='{dst_val}')."
+                )
+            if dst_val not in dst_known:
+                raise ValueError(
+                    f"Dangling reference in {rel_name}: unknown {dst_key} '{dst_val}' (source {src_key}='{src_val}')."
+                )
 
     # Compute local 384-d embeddings for all :Step nodes
     embeddings = embed_texts(step_embed_texts, decimals=None)
@@ -386,16 +571,22 @@ def _remove_path_and_sidecars(path: Path) -> None:
                 sidecar.unlink()
 
 
-def build_store(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
-    """Ingest corpus into tmp_build.rl, compact into db_path, write MANIFEST, JSON export, and seed_bundle.json."""
-    corpus = parse_corpus()
+def stage_compacted_store(
+    staging_dir: Path,
+    corpus_dir: Path = CORPUS_DIR,
+    eval_tasks_path: Path = EVAL_TASKS_JSON,
+    include_seed_bundle: bool = True,
+) -> dict[str, Any]:
+    """Ingest corpus into a unique staging dir and compact via `relate clone` without touching live store."""
+    corpus = parse_corpus(corpus_dir=corpus_dir)
     nodes = corpus["nodes"]
     rels = corpus["relationships"]
     schema_ddl = load_schema_statements()
 
-    tmp_build = REPO_ROOT / "tmp_build.rl"
+    tmp_build = staging_dir / "tmp_build.rl"
+    compacted_rl = staging_dir / "compacted.rl"
     _remove_path_and_sidecars(tmp_build)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    _remove_path_and_sidecars(compacted_rl)
 
     conn = relate.connect(str(tmp_build))
     try:
@@ -418,7 +609,7 @@ def build_store(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
             """
             UNWIND $rows AS r
             CREATE (:Tool {
-              id: r.id, binary: r.binary, subcommand: r.subcommand,
+              id: r.id, name: r.id, binary: r.binary, subcommand: r.subcommand,
               live_status: r.live_status, schema_version: r.schema_version, summary: r.summary
             })
             """,
@@ -428,7 +619,7 @@ def build_store(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
             """
             UNWIND $rows AS r
             CREATE (:Flag {
-              id: r.id, tool_id: r.tool_id, name: r.name, short_name: r.short_name,
+              id: r.id, name: r.id, flag_name: r.name, tool_id: r.tool_id, short_name: r.short_name,
               value_type: r.value_type, syntax: r.syntax, required: r.required,
               live_status: r.live_status, deprecated_since: r.deprecated_since,
               replacement_flag: r.replacement_flag
@@ -440,7 +631,7 @@ def build_store(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
             f"""
             UNWIND $rows AS r
             CREATE (:Step {{
-              id: r.id, skill_id: r.skill_id, title: r.title, kind: r.kind,
+              id: r.id, name: r.id, skill_id: r.skill_id, title: r.title, kind: r.kind,
               order: r.order, instruction: r.instruction, done_criteria: r.done_criteria,
               expect_status: r.expect_status, token_cost: r.token_cost,
               deprecated: r.deprecated, embedding: vector(r.embedding, {EMBEDDING_DIM}, FLOAT32)
@@ -452,7 +643,7 @@ def build_store(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
             """
             UNWIND $rows AS r
             CREATE (:Example {
-              id: r.id, title: r.title, command: r.command, expected_output: r.expected_output,
+              id: r.id, name: r.id, title: r.title, command: r.command, expected_output: r.expected_output,
               exit_code: r.exit_code, verified_at: r.verified_at, token_cost: r.token_cost
             })
             """,
@@ -462,7 +653,7 @@ def build_store(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
             """
             UNWIND $rows AS r
             CREATE (:Claim {
-              id: r.id, text: r.text, scope: r.scope, valid_from: r.valid_from,
+              id: r.id, name: r.id, text: r.text, scope: r.scope, valid_from: r.valid_from,
               valid_to: r.valid_to, recorded_at: r.recorded_at, closed_at: r.closed_at,
               grounding_score: r.grounding_score
             })
@@ -473,7 +664,7 @@ def build_store(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
             """
             UNWIND $rows AS r
             CREATE (:TraceRun {
-              id: r.id, session_id: r.session_id, executed_at: r.executed_at,
+              id: r.id, name: r.id, session_id: r.session_id, executed_at: r.executed_at,
               tool_id: r.tool_id, command: r.command, observed_status: r.observed_status,
               exit_code: r.exit_code, error_code: r.error_code, notes: r.notes
             })
@@ -567,91 +758,43 @@ def build_store(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
         conn.close()
 
     relate_exe = find_relate_exe()
-    _remove_path_and_sidecars(db_path)
     clone_res = subprocess.run(
-        [relate_exe, "clone", str(tmp_build), str(db_path)],
+        [relate_exe, "clone", str(tmp_build), str(compacted_rl)],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        timeout=60,
         check=False,
     )
     if clone_res.returncode != 0:
         raise RuntimeError(f"relate clone failed ({clone_res.returncode}): {clone_res.stderr}")
     _remove_path_and_sidecars(tmp_build)
 
-    corpus_sha256 = sha256_file(db_path)
-    MANIFEST_PATH.write_text(f"{corpus_sha256}\n", encoding="utf-8")
+    corpus_sha256 = sha256_file(compacted_rl)
 
     info_res = subprocess.run(
-        [relate_exe, "info", "--database", str(db_path), "--json"],
+        [relate_exe, "info", "--database", str(compacted_rl), "--json"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        timeout=30,
         check=False,
     )
     if info_res.returncode != 0:
         raise RuntimeError(f"relate info failed ({info_res.returncode}): {info_res.stderr}")
 
-    _remove_path_and_sidecars(JSON_EXPORT_DIR)
+    staged_json_export = staging_dir / "json_export"
+    _remove_path_and_sidecars(staged_json_export)
     export_res = subprocess.run(
-        [relate_exe, "clone", "--to-snapshot-format", "json", str(db_path), str(JSON_EXPORT_DIR)],
+        [relate_exe, "clone", "--to-snapshot-format", "json", str(compacted_rl), str(staged_json_export)],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        timeout=60,
         check=False,
     )
     if export_res.returncode != 0:
         raise RuntimeError(f"relate clone json export failed ({export_res.returncode}): {export_res.stderr}")
-
-    # Build web/public/seed_bundle.json
-    eval_payload = json.loads(EVAL_TASKS_JSON.read_text(encoding="utf-8"))
-    eval_tasks = eval_payload.get("tasks", [])
-    eval_vecs = embed_texts([t["query"] for t in eval_tasks], decimals=5)
-    eval_query_vectors = {t["id"]: vec for t, vec in zip(eval_tasks, eval_vecs)}
-
-    # Pick 12 representative sample tasks (spread across skills, including multi-hop + single-step)
-    sample_indices = [0, 3, 6, 9, 12, 15, 18, 21, 24, 25, 27, 29]
-    sample_tasks: list[dict[str, Any]] = []
-    seen_sample_ids: set[str] = set()
-    for idx in sample_indices:
-        if idx < len(eval_tasks):
-            t = eval_tasks[idx]
-            seen_sample_ids.add(t["id"])
-            sample_tasks.append(
-                {
-                    "id": t["id"],
-                    "query": t["query"],
-                    "target_skill_id": t["target_skill_id"],
-                    "embedding": eval_query_vectors[t["id"]],
-                }
-            )
-    for t in eval_tasks:
-        if len(sample_tasks) >= 12:
-            break
-        if t["id"] not in seen_sample_ids:
-            seen_sample_ids.add(t["id"])
-            sample_tasks.append(
-                {
-                    "id": t["id"],
-                    "query": t["query"],
-                    "target_skill_id": t["target_skill_id"],
-                    "embedding": eval_query_vectors[t["id"]],
-                }
-            )
-
-    # Round step embeddings to 5 decimals for compact browser bundle
-    compact_steps = []
-    for st in nodes["steps"]:
-        st_copy = dict(st)
-        st_copy["embedding"] = [round(float(x), 5) for x in st["embedding"]]
-        compact_steps.append(st_copy)
-    compact_nodes = dict(nodes)
-    compact_nodes["steps"] = compact_steps
-
-    queries = {
-        path.stem: path.read_text(encoding="utf-8").strip()
-        for path in sorted(QUERIES_DIR.glob("q*.cypher"))
-    }
 
     node_counts = {
         "Skill": len(nodes["skills"]),
@@ -675,39 +818,126 @@ def build_store(db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any]:
         "CONFLICTS_WITH": len(rels["conflicts_with"]),
     }
     total_flat_tokens = sum(int(s["total_tokens"]) for s in nodes["skills"])
-
-    seed_bundle = {
-        "version": "1.0",
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "embedding_model": MODEL_NAME,
-        "dimensions": EMBEDDING_DIM,
-        "corpus_sha256": corpus_sha256,
-        "stats": {
-            "nodes": node_counts,
-            "relationships": rel_counts,
-            "total_nodes": sum(node_counts.values()),
-            "total_relationships": sum(rel_counts.values()),
-            "total_flat_tokens": total_flat_tokens,
-        },
-        "schema_ddl": schema_ddl,
-        "nodes": compact_nodes,
-        "relationships": rels,
-        "queries": queries,
-        "sample_tasks": sample_tasks,
-        "eval_query_vectors": eval_query_vectors,
+    stats_payload = {
+        "nodes": node_counts,
+        "relationships": rel_counts,
+        "total_nodes": sum(node_counts.values()),
+        "total_relationships": sum(rel_counts.values()),
+        "total_flat_tokens": total_flat_tokens,
     }
 
-    SEED_BUNDLE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SEED_BUNDLE_PATH.write_text(json.dumps(seed_bundle, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+    seed_bundle: dict[str, Any] | None = None
+    if include_seed_bundle:
+        eval_payload = json.loads(eval_tasks_path.read_text(encoding="utf-8"))
+        eval_tasks = eval_payload.get("tasks", [])
+        eval_vecs = embed_texts([t["query"] for t in eval_tasks], decimals=5)
+        eval_query_vectors = {t["id"]: vec for t, vec in zip(eval_tasks, eval_vecs)}
+
+        sample_indices = [0, 3, 6, 9, 12, 15, 18, 21, 24, 25, 27, 29]
+        sample_tasks: list[dict[str, Any]] = []
+        seen_sample_ids: set[str] = set()
+        for idx in sample_indices:
+            if idx < len(eval_tasks):
+                t = eval_tasks[idx]
+                seen_sample_ids.add(t["id"])
+                sample_tasks.append(
+                    {
+                        "id": t["id"],
+                        "query": t["query"],
+                        "target_skill_id": t["target_skill_id"],
+                        "embedding": eval_query_vectors[t["id"]],
+                    }
+                )
+        for t in eval_tasks:
+            if len(sample_tasks) >= 12:
+                break
+            if t["id"] not in seen_sample_ids:
+                seen_sample_ids.add(t["id"])
+                sample_tasks.append(
+                    {
+                        "id": t["id"],
+                        "query": t["query"],
+                        "target_skill_id": t["target_skill_id"],
+                        "embedding": eval_query_vectors[t["id"]],
+                    }
+                )
+
+        compact_steps = []
+        for st in nodes["steps"]:
+            st_copy = dict(st)
+            st_copy["embedding"] = [round(float(x), 5) for x in st["embedding"]]
+            compact_steps.append(st_copy)
+        compact_nodes = dict(nodes)
+        compact_nodes["steps"] = compact_steps
+
+        queries = {
+            path.stem: path.read_text(encoding="utf-8").strip()
+            for path in sorted(QUERIES_DIR.glob("q*.cypher"))
+        }
+
+        seed_bundle = {
+            "version": "1.0",
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "embedding_model": MODEL_NAME,
+            "dimensions": EMBEDDING_DIM,
+            "corpus_sha256": corpus_sha256,
+            "stats": stats_payload,
+            "schema_ddl": schema_ddl,
+            "nodes": compact_nodes,
+            "relationships": rels,
+            "queries": queries,
+            "sample_tasks": sample_tasks,
+        }
+
+    return {
+        "compacted_rl": compacted_rl,
+        "sha256": corpus_sha256,
+        "json_export": staged_json_export,
+        "seed_bundle": seed_bundle,
+        "stats": stats_payload,
+        "relate_info": json.loads(info_res.stdout) if info_res.stdout.strip().startswith("{") else info_res.stdout.strip(),
+    }
+
+
+def build_store(
+    db_path: Path = DEFAULT_DB_PATH,
+    corpus_dir: Path = CORPUS_DIR,
+    manifest_path: Path = MANIFEST_PATH,
+    json_export_dir: Path = JSON_EXPORT_DIR,
+    seed_bundle_path: Path = SEED_BUNDLE_PATH,
+    include_seed_bundle: bool = True,
+) -> dict[str, Any]:
+    """Ingest corpus in an isolated temp dir, compact into db_path, write MANIFEST, JSON export, and seed_bundle.json."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="skillledger_build_") as tmpdir:
+        staged = stage_compacted_store(
+            staging_dir=Path(tmpdir),
+            corpus_dir=corpus_dir,
+            include_seed_bundle=include_seed_bundle,
+        )
+        _remove_path_and_sidecars(db_path)
+        shutil.copy2(staged["compacted_rl"], db_path)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(f"{staged['sha256']}\n", encoding="utf-8")
+
+        _remove_path_and_sidecars(json_export_dir)
+        shutil.copytree(staged["json_export"], json_export_dir)
+
+        if include_seed_bundle and staged["seed_bundle"] is not None:
+            seed_bundle_path.parent.mkdir(parents=True, exist_ok=True)
+            seed_bundle_path.write_text(
+                json.dumps(staged["seed_bundle"], separators=(",", ":"), ensure_ascii=False),
+                encoding="utf-8",
+            )
 
     return {
         "database": str(db_path),
-        "sha256": corpus_sha256,
-        "manifest": str(MANIFEST_PATH),
-        "json_export": str(JSON_EXPORT_DIR),
-        "seed_bundle": str(SEED_BUNDLE_PATH),
-        "stats": seed_bundle["stats"],
-        "relate_info": json.loads(info_res.stdout) if info_res.stdout.strip().startswith("{") else info_res.stdout.strip(),
+        "sha256": staged["sha256"],
+        "manifest": str(manifest_path),
+        "json_export": str(json_export_dir),
+        "seed_bundle": str(seed_bundle_path) if include_seed_bundle else None,
+        "stats": staged["stats"],
+        "relate_info": staged["relate_info"],
     }
 
 

@@ -138,7 +138,7 @@ def test_mcp_stdio_read_only_and_sha_invariance() -> None:
     (RESULTS_DIR / "mcp_check.txt").write_text(
         "\n".join(
             [
-                f"command: {' '.join(cmd)}",
+                f"command: {' '.join(['relate', *cmd[1:]])}",
                 f"tools_list: {tool_names}",
                 f"get_schema_keys: {sorted(schema_payload.keys()) if isinstance(schema_payload, dict) else 'ok'}",
                 f"read_cypher_rows: {len(rows)}",

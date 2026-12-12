@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: skillledger
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: SKILLLEDGER_SERVE_WEB
+        value: "true"
+      - key: SKILLLEDGER_HOST
+        value: "0.0.0.0"
+      - key: SKILLLEDGER_WARMUP_EMBEDDER
+        value: "true"
+      - key: SKILLLEDGER_ADMIN_TOKEN
+        generateValue: true
+      - key: HF_HUB_DISABLE_PROGRESS_BARS
+        value: "1"
+      - key: TOKENIZERS_PARALLELISM
+        value: "false"

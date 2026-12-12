@@ -12,11 +12,14 @@ else
   RELATE := relate
 endif
 
-.PHONY: setup build-store verify benchmark demo build-web serve-web
+.PHONY: setup setup-api build-store verify test benchmark demo build-web serve-web serve-api mcp-check brief
 
 setup:
 	$(PIP) install -r requirements.txt
 	cd web && npm install
+
+setup-api:
+	$(PIP) install -r requirements-api.txt
 
 build-store:
 	$(PYTHON) -m skillledger.ingest
@@ -24,8 +27,13 @@ build-store:
 verify:
 	$(PYTHON) -m pytest -v tests/
 
+test: verify
+
 benchmark:
 	$(PYTHON) benchmarks/run_benchmark.py
+
+brief:
+	@$(PYTHON) -m skillledger brief
 
 demo: build-store verify benchmark
 	$(PYTHON) -m skillledger stats --json
@@ -37,3 +45,9 @@ build-web:
 
 serve-web:
 	cd web && npm run preview -- --port 4173
+
+serve-api:
+	$(PYTHON) -m skillledger serve --host 127.0.0.1 --port 8000
+
+mcp-check:
+	$(PYTHON) -m pytest -v tests/test_mcp.py tests/test_toon_diff_mcp.py -k "mcp"

@@ -4,6 +4,7 @@ OPTIONAL MATCH (st:Step)-[:ASSERTS]->(c)
 OPTIONAL MATCH (newer:Claim)-[sup:SUPERSEDES]->(c)
 WITH c,
      [x IN collect(DISTINCT st.id) WHERE x IS NOT NULL] AS asserted_by_steps,
+     [x IN collect(DISTINCT st.skill_id) WHERE x IS NOT NULL] AS asserted_skill_ids,
      head([x IN collect(DISTINCT newer.id) WHERE x IS NOT NULL]) AS superseded_by,
      head([x IN collect(DISTINCT sup.at) WHERE x IS NOT NULL]) AS superseded_at,
      (c.valid_from <= $as_of AND (c.valid_to IS NULL OR $as_of < c.valid_to)) AS actually_valid_on,
@@ -22,6 +23,7 @@ RETURN
   (actually_valid_on <> agent_believed_on) AS belief_gap,
   superseded_by,
   superseded_at,
-  asserted_by_steps
+  asserted_by_steps,
+  asserted_skill_ids
 ORDER BY belief_gap DESC, c.recorded_at ASC, c.id ASC
 LIMIT 100

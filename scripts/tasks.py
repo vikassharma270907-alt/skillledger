@@ -44,8 +44,16 @@ def verify() -> None:
     _run([_python(), "-m", "pytest", "-v", "tests/"])
 
 
+def mcp_check() -> None:
+    _run([_python(), "-m", "pytest", "-v", "tests/test_mcp.py", "tests/test_toon_diff_mcp.py", "-k", "mcp"])
+
+
 def benchmark() -> None:
     _run([_python(), "benchmarks/run_benchmark.py"])
+
+
+def brief() -> None:
+    subprocess.run([_python(), "-m", "skillledger", "brief"], cwd=ROOT, check=True)
 
 
 def demo() -> None:
@@ -75,14 +83,27 @@ def serve_web() -> None:
     _run([_npm(), "run", "preview", "--", "--port", "4173"], cwd=ROOT / "web")
 
 
+def setup_api() -> None:
+    _run([_python(), "-m", "pip", "install", "-r", "requirements-api.txt"])
+
+
+def serve_api() -> None:
+    _run([_python(), "-m", "skillledger", "serve", "--host", "127.0.0.1", "--port", "8000"])
+
+
 TARGETS = {
     "setup": setup,
+    "setup-api": setup_api,
     "build-store": build_store,
     "verify": verify,
+    "test": verify,
     "benchmark": benchmark,
+    "brief": brief,
     "demo": demo,
     "build-web": build_web,
     "serve-web": serve_web,
+    "serve-api": serve_api,
+    "mcp-check": mcp_check,
 }
 
 
